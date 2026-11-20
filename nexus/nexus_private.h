@@ -119,11 +119,8 @@ struct nexus_thread {
 	 * holds a ref on it. Lock this team to touch the record. */
 	struct nexus_team*		home;
 
-	/* Incarnation stamp: bumped from a global counter at every record
-	 * creation, so two records that ever shared one tid carry different
-	 * generations. Always in [1, 2^31-1]: never 0 (0 means "no record"),
-	 * never negative, so an int32_t consumer checking "< 0" cannot be
-	 * fooled by a valid generation (the PR #46 sign bug class). */
+	/* Incarnation stamp from a global counter, so two records that shared a
+	 * tid carry different generations. In [1, 2^31-1], never 0 or negative. */
 	int32_t					generation;
 
 	char					name[B_OS_NAME_LENGTH];
@@ -272,9 +269,9 @@ struct nexus_vref {
 	struct list_head		slots;
 	struct mutex			slots_lock;
 
-	/* Pinned (path_get): overlay dentry survives d_move and copy-up, so
-	 * path.dentry->d_inode is stable. Pins the mount — umount sees -EBUSY
-	 * until the owning team exits (accepted trade). */
+	/* Pinned (path_get): the overlay dentry survives d_move and copy-up, so
+	 * path.dentry->d_inode is stable. The mount pin makes umount see -EBUSY
+	 * until the owning team exits. */
 	struct path				path;
 	fmode_t					mode;	/* allowed backing mode */
 };

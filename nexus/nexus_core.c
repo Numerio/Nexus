@@ -56,14 +56,10 @@ EXPORT_SYMBOL(nexus_teams);
 static DEFINE_IDR(nexus_teams_idr);
 static DEFINE_SPINLOCK(nexus_teams_lock);
 
-/* Global tid -> struct nexus_thread index of every registered record.
- * WAITFOR resolves through it: a tid is either registered
- * (known, resolvable) or unknown -- there is no third state to guess about.
- * Occupancy rule: a tid maps to its OLDEST still-retained record; a later
- * nexus_thread_init() for an already-mapped tid (e.g. a fork child opening
- * its own team while the creator-registered record lives in the parent's
- * team) stays unindexed and is reachable through its team only. Leaf
- * spinlock. */
+/* Global tid -> record index. A tid maps to its oldest retained record; a
+ * later nexus_thread_init() for a mapped tid (a fork child opening its own
+ * team while the creator-registered record lives in the parent's) stays
+ * unindexed and is reachable through its team only. Leaf spinlock. */
 static DEFINE_IDR(nexus_threads_idr);
 static DEFINE_SPINLOCK(nexus_threads_idr_lock);
 
@@ -76,10 +72,8 @@ static struct nexus_thread* nexus_thread_init(struct nexus_team *team,
 static void nexus_thread_destroy(struct kref* ref);
 static void nexus_team_free(struct kref *ref);
 
-/* Always in [1, 2^31-1]: never 0 (0 would read as "no record"), never
- * negative (a signed-int consumer checking "< 0" must only ever see real
- * errors there). Wraps after 2^31 incarnations, which only aliases two
- * incarnations 2^31 apart -- the recycling window itself is far shorter. */
+/* In [1, 2^31-1]: 0 reads as "no record" and a negative value would look
+ * like an error to a signed consumer. Wraps after 2^31 incarnations. */
 static int32_t nexus_thread_next_generation(void)
 {
 	int64_t gen = atomic64_inc_return(&nexus_thread_generation_ctr)
@@ -115,9 +109,8 @@ static struct nexus_thread* nexus_thread_lookup_rcu(int32_t tid)
 	return t;
 }
 
-/* The index entry holds a reference: nexus_thread_retire() drops it along
- * with the tree's. Without it, retire over-put and freed a record whose exit
- * hook was still pending (refcount underflow in nexus_thread_exit_work). */
+/* The index entry holds a reference, dropped by nexus_thread_retire() along
+ * with the tree's. */
 static int nexus_thread_index(struct nexus_thread *thread)
 {
 	unsigned long flags;
@@ -140,11 +133,9 @@ static int nexus_thread_index(struct nexus_thread *thread)
 	return ret;
 }
 
-/* Drop a record's index entry. Called ONLY at retirement sites (where the
- * record leaves its team's rbtree, or the team itself dies), never from
- * nexus_thread_destroy: retirement is serialized under the home team's
- * lock, so an erased entry can never belong to a newer record for the same
- * tid. Returns true if this record was the indexed one. */
+/* Drop a record's index entry. Only retirement sites call it, under the home
+ * team's lock, so the erased entry cannot belong to a newer record for the
+ * same tid. Returns true if this record was the indexed one. */
 static bool nexus_thread_unindex(struct nexus_thread *thread)
 {
 	unsigned long flags;
@@ -305,14 +296,12 @@ static void nexus_thread_exit_work(struct callback_head *head)
 	kref_put(&thread->ref_count, nexus_thread_destroy);
 }
 
-/* Exit detection. The record is parked in a pid-keyed table (holding a
- * ref) and the sched_process_exit probe, which runs in do_exit() before
- * exit_task_work(), hands it to task_work there. nexus_thread_exit_work()
- * therefore only ever runs at real exit, in sleepable context, with the
- * real exit_code. Queuing the task_work directly at arm time is wrong:
- * TWA_NONE work also runs on the task's next return to user mode (rseq sets
- * TIF_NOTIFY_RESUME on every reschedule) and marked live threads exited --
- * wait_for_thread() returning at once with status 0 (Nexus #12). */
+/* The record is parked in a pid-keyed table (holding a ref) and the
+ * sched_process_exit probe, which runs before exit_task_work(), hands it to
+ * task_work. The work thus runs only at real exit, sleepable, with the real
+ * exit_code. Queuing at arm time is wrong: TWA_NONE work also runs on the
+ * next return to user mode (rseq sets TIF_NOTIFY_RESUME on reschedule) and
+ * would mark live threads exited. */
 static DEFINE_HASHTABLE(nexus_exit_hash, 8);
 /* raw_spinlock_t: the probe runs with preemption disabled, where on
  * PREEMPT_RT spinlock_t is a sleeping lock (scheduling while atomic). */
@@ -350,9 +339,9 @@ static void nexus_find_exit_tp(struct tracepoint *tp, void *priv)
 }
 
 /* Arm exit detection for a thread on the given task. Idempotent via
- * exit_hook_installed. Returns false if the task is already exiting and
- * the probe may have been missed -- the caller must then finish the record
- * itself (see nexus_thread_arm_exit_or_finish) so waiters can never hang. */
+ * exit_hook_installed. Returns false if the task is already exiting and the
+ * probe may have been missed. The caller must then finish the record itself
+ * (see nexus_thread_arm_exit_or_finish) so waiters never hang. */
 static bool nexus_thread_arm_exit_hook(struct nexus_thread *thread,
 	struct task_struct *task)
 {
@@ -394,9 +383,9 @@ static bool nexus_thread_arm_exit_hook(struct nexus_thread *thread,
 }
 
 /* Arm the exit hook; if the task is already exiting, finish the record right
- * away with a synthesized status instead. A thread that died before the hook
- * could be armed then still resolves cleanly through WAITFOR (immediate
- * B_ERROR, not a hang and not B_BAD_THREAD_ID). Caller holds thread->home->lock. */
+ * away with a synthesized status. WAITFOR then returns an immediate B_ERROR
+ * instead of hanging or failing with B_BAD_THREAD_ID. Caller holds
+ * thread->home->lock. */
 static void nexus_thread_arm_exit_or_finish(struct nexus_thread *thread,
 	struct task_struct *task)
 {
@@ -731,12 +720,9 @@ static struct nexus_thread* register_thread(struct nexus_team *team, pid_t pid) 
 			if (!thread->has_thread_exited)
 				return thread;
 
-			/* The record under this tid has exited; a live task
-			 * cannot still own it (the exit work runs before the
-			 * pid is released), so this is a recycled tid.
-			 * Retire the stale incarnation -- its waiters were
-			 * woken at its exit and its state is frozen -- and
-			 * register a fresh one that inherits nothing. */
+			/* The record under this tid has exited and a live task cannot
+			 * still own it, so the tid was recycled. Retire the stale
+			 * incarnation and register a fresh one. */
 			pr_warn_ratelimited("nexus: recycled tid=%d in team=%d: stale record (gen=%d) retired\n",
 				(int)pid, (int)team->id, thread->generation);
 			rb_erase(&thread->node, &team->threads);
@@ -760,9 +746,8 @@ static struct nexus_thread* register_thread(struct nexus_team *team, pid_t pid) 
 }
 
 static struct nexus_thread* find_thread_by_id(struct nexus_team *team, int32_t pid) {
-	if (team->main_thread && team->main_thread->id == pid) {
+	if (team->main_thread && team->main_thread->id == pid)
 		return team->main_thread;
-	}
 
 	struct nexus_thread *thread = NULL;
 	struct rb_node *parent = NULL;
@@ -853,11 +838,9 @@ static long nexus_precreate_child_team(pid_t child_pid)
 	if (child_team->main_thread != NULL)
 		child_team->main_thread->spawn_pending = true;
 
-	/* The pre-created team holds no fd of its own: without an exit hook
-	 * its orphan cleanup (nexus_thread_exit_work) can never run, and a
-	 * child that dies before its first open() leaves a stale
-	 * pre-registration behind (the PR #47 hang). Arming the hook ties the
-	 * team's lifetime to the child's lifetime. */
+	/* The pre-created team holds no fd, so without an exit hook its orphan
+	 * cleanup never runs and a child dying before its first open() leaves a
+	 * stale pre-registration. The hook ties the team to the child. */
 	if (child_team->main_thread != NULL
 			&& child_task->pid == child_task->tgid)
 		nexus_thread_arm_exit_or_finish(child_team->main_thread,
@@ -870,16 +853,13 @@ static long nexus_precreate_child_team(pid_t child_pid)
 	return ret;
 }
 
-/* Resolve a target tid to its record, with a reference. Native threads are
- * registered before their id can be known (REGISTER, or the thread's own
- * first call), so the index lookup hits and nothing below runs for them. A
- * thread nexus has not met yet (created outside libroot2, or a fork child
- * before its first open()) is registered on first contact, if it is alive
- * and nexus-aware: a thread of a process that opened nexus, or a child
- * process of the caller, whose team is then pre-created unless
- * own_team_only is set. Anything else is unknown. The first-contact path
- * spans the team table, the thread index and a team tree, so it runs under
- * nexus_main_lock. The caller must hold no team lock. */
+/* Resolve a target tid to its record, with a reference. Registered threads
+ * hit the index. One nexus has not met yet is registered on first contact if
+ * it is alive and nexus-aware: a thread of a process that opened nexus, or a
+ * child of the caller, whose team is then pre-created unless own_team_only is
+ * set. Anything else is unknown. Runs under nexus_main_lock because it spans
+ * the team table, thread index and a team tree. The caller must hold no team
+ * lock. */
 static struct nexus_thread *nexus_resolve_thread(pid_t tid, bool own_team_only)
 {
 	struct nexus_thread *thread;
@@ -1245,10 +1225,9 @@ static long nexus_thread_do_register(struct nexus_team *team,
 		return ret;
 	}
 
-	/* Register in the caller's team, keyed by the child tid: the record
-	 * outlives the child's exit (so post-mortem WAITFOR serves the real
-	 * status) and no pre-created child team is needed, so nothing can go
-	 * stale (the PR #47 hang is structurally absent). */
+	/* Register in the caller's team, keyed by the child tid, so the record
+	 * outlives the child's exit and post-mortem WAITFOR serves the real
+	 * status. No pre-created child team is needed. */
 	mutex_lock(&team->lock);
 	child_record = register_thread(team, (pid_t)child_tid);
 	if (child_record == NULL) {

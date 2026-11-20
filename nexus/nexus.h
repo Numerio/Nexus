@@ -201,9 +201,9 @@ struct nexus_port_write {
 	int32_t			ret;
 };
 
-/* Phase 2a: cap-bearing port I/O. kind = 1 (VREF) is the only kind
- * defined. buffer_offset is purely receiver-side bookkeeping; the
- * kernel does not interpret the message bytes. */
+/* Cap-bearing port I/O. kind = 1 (VREF) is the only kind defined.
+ * buffer_offset is purely receiver-side bookkeeping; the kernel does not
+ * interpret the message bytes. */
 #define NEXUS_PORT_CAP_VREF 1
 
 struct nexus_port_cap_in {
