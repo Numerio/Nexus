@@ -29,6 +29,7 @@ extern struct hlist_head nexus_teams;
 #include "vref.h"
 #include "query.h"
 #include "nexus_vfs_compat.h"
+#include "nexus_xattr.h"
 #include "attribute.h"
 #include "index.h"
 #include "volume.h"
@@ -2995,12 +2996,8 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 		return;
 
 	// Only user.beos.* xattrs are visible
-	if (!name)
+	if (!name || !nexus_xattr_is_prefixed(name))
 		return;
-	static const char kBeosPrefix[] = "user.beos.";
-	if (strncmp(name, kBeosPrefix, sizeof(kBeosPrefix) - 1) != 0)
-		return;
-
 	/* Atomic context cannot take the mutexes below; defer to the
 	 * dispatch workqueue instead of dropping the event. */
 	if (in_atomic() || irqs_disabled()) {
@@ -3027,7 +3024,7 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 		return;
 	}
 
-	const char *stripped_name = name + sizeof(kBeosPrefix) - 1;
+	const char *stripped_name = nexus_xattr_strip(name);
 
 	nm_dbg("nexus_nm_notify_xattr: ino=%lu name='%s' cause=%d\n",
 		(unsigned long)inode->i_ino, name ? name : "(null)", cause);

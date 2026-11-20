@@ -22,6 +22,7 @@
 #include "index.h"
 #include "nexus.h"
 #include "nexus_vfs_compat.h"
+#include "nexus_xattr.h"
 #include "volume.h"
 
 
@@ -29,8 +30,8 @@
 #define idx_warn(fmt, ...) pr_warn("nexus_idx: WARN: "  fmt, ##__VA_ARGS__)
 
 /* xattr key names for index metadata (stored on the marker file) */
-#define IDX_XATTR_TYPE  "user.beos.index_type"
-#define IDX_XATTR_FLAGS "user.beos.index_flags"
+#define IDX_XATTR_TYPE  NEXUS_ATTR_PREFIX "index_type"
+#define IDX_XATTR_FLAGS NEXUS_ATTR_PREFIX "index_flags"
 
 #define INDEXES_ROOT      "/system/indexes"
 #define INDEXES_ROOT_LEN  16

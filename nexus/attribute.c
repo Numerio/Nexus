@@ -22,6 +22,7 @@
 #include "node_monitor.h"
 #include "nexus.h"
 #include "volume.h"
+#include "nexus_xattr.h"
 
 #ifndef NEXUS_ATTR_DEBUG
 #define NEXUS_ATTR_DEBUG 0
@@ -36,8 +37,6 @@
 #define attr_err(fmt, ...)  pr_err("nexus_attr: ERROR: " fmt, ##__VA_ARGS__)
 #define attr_warn(fmt, ...) pr_warn("nexus_attr: WARN: "  fmt, ##__VA_ARGS__)
 
-#define ATTR_PREFIX     "user.beos."
-#define ATTR_PREFIX_LEN 10
 #define ATTR_LOCK_HASH_BITS 6
 
 struct attr_lock {
@@ -138,13 +137,7 @@ static int build_xattr_name(const char *attr_name, char *out,
 	if (nlen > NEXUS_ATTR_NAME_MAX)
 		return -ENAMETOOLONG;
 
-	if (ATTR_PREFIX_LEN + nlen + 1 > out_size)
-		return -ENAMETOOLONG;
-
-	memcpy(out, ATTR_PREFIX, ATTR_PREFIX_LEN);
-	memcpy(out + ATTR_PREFIX_LEN, attr_name, nlen);
-	out[ATTR_PREFIX_LEN + nlen] = '\0';
-	return 0;
+	return nexus_xattr_build(attr_name, nlen, out, out_size);
 }
 
 
@@ -250,8 +243,7 @@ long nexus_attr_ioctl_dir_open(unsigned long arg)
 	end   = list_buf + list_size;
 	while (entry < end) {
 		size_t len = strnlen(entry, end - entry);
-		if (len >= ATTR_PREFIX_LEN &&
-		    memcmp(entry, ATTR_PREFIX, ATTR_PREFIX_LEN) == 0)
+		if (len >= NEXUS_ATTR_PREFIX_LEN && nexus_xattr_is_prefixed(entry))
 			count++;
 		entry += len + 1;
 	}
@@ -267,9 +259,9 @@ long nexus_attr_ioctl_dir_open(unsigned long arg)
 		count = 0;
 		while (entry < end) {
 			size_t len = strnlen(entry, end - entry);
-			if (len >= ATTR_PREFIX_LEN &&
-			    memcmp(entry, ATTR_PREFIX, ATTR_PREFIX_LEN) == 0) {
-				names[count] = kstrdup(entry + ATTR_PREFIX_LEN,
+			if (len >= NEXUS_ATTR_PREFIX_LEN
+			    && nexus_xattr_is_prefixed(entry)) {
+				names[count] = kstrdup(nexus_xattr_strip(entry),
 						       GFP_KERNEL);
 				if (!names[count]) {
 					size_t i;

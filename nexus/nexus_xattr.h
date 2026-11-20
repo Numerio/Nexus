@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Copyright (C) 2026 Dario Casalinuovo
+ */
+
+/* One owner for the user.beos. xattr namespace: attributes, query
+ * predicates and the index marker files all spell it through here. */
+
+#ifndef _NEXUS_XATTR_H
+#define _NEXUS_XATTR_H
+
+#include <linux/string.h>
+#include <linux/errno.h>
+
+#define NEXUS_ATTR_PREFIX	"user.beos."
+#define NEXUS_ATTR_PREFIX_LEN	(sizeof(NEXUS_ATTR_PREFIX) - 1)
+
+/* The caller validates the name length policy; only the join and the
+ * buffer bound live here. */
+static inline int nexus_xattr_build(const char *name, size_t alen,
+				    char *out, size_t out_size)
+{
+	if (NEXUS_ATTR_PREFIX_LEN + alen + 1 > out_size)
+		return -ENAMETOOLONG;
+
+	memcpy(out, NEXUS_ATTR_PREFIX, NEXUS_ATTR_PREFIX_LEN);
+	memcpy(out + NEXUS_ATTR_PREFIX_LEN, name, alen);
+	out[NEXUS_ATTR_PREFIX_LEN + alen] = '\0';
+	return 0;
+}
+
+static inline bool nexus_xattr_is_prefixed(const char *name)
+{
+	return strncmp(name, NEXUS_ATTR_PREFIX, NEXUS_ATTR_PREFIX_LEN) == 0;
+}
+
+static inline const char *nexus_xattr_strip(const char *name)
+{
+	return name + NEXUS_ATTR_PREFIX_LEN;
+}
+
+#endif /* _NEXUS_XATTR_H */
