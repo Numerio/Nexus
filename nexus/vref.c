@@ -198,6 +198,36 @@ nexus_vref_backing_mode(const struct nexus_vref *entry)
 	return entry->mode;
 }
 
+/* Open(2)-equivalent check on the pinned path with the caller's creds:
+ * the final inode only, since the kernel holds the dentry and does no
+ * path walk. allowed_mode is applied by the caller and only narrows. */
+static int
+nexus_vref_check_open(const struct path *path, fmode_t open_mode)
+{
+	struct inode *inode;
+	int mask = 0;
+
+	if (path->dentry == NULL || path->dentry->d_inode == NULL)
+		return -ENOENT;
+
+	inode = path->dentry->d_inode;
+
+	if (open_mode & FMODE_READ)
+		mask |= MAY_READ;
+	if (open_mode & FMODE_WRITE)
+		mask |= MAY_WRITE;
+	if (mask == 0)
+		return 0;
+
+	/* may_open rule: no write through a read-only mount. */
+	if ((mask & MAY_WRITE)
+		&& ((path->mnt->mnt_flags & MNT_READONLY)
+			|| sb_rdonly(path->mnt->mnt_sb)))
+		return -EROFS;
+
+	return inode_permission(mnt_idmap(path->mnt), inode, mask | MAY_OPEN);
+}
+
 static int
 nexus_vref_add_slot_for(struct nexus_vref *entry, pid_t target_team,
 	fmode_t allowed_mode, vref_key *out_key)
@@ -421,6 +451,12 @@ nexus_vref_open(struct nexus_vref_open __user *uarg)
 
 	if (ret != B_OK)
 		return ret;
+
+	if (!path_only && !d_is_symlink(path.dentry)) {
+		ret = nexus_vref_check_open(&path, open_mode);
+		if (ret != B_OK)
+			goto out;
+	}
 
 	/* dentry_open takes open(2) flags; passing READ|WRITE fmode bits
 	 * reads as an invalid access mode and the fd fails every I/O. */
