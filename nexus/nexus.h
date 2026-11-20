@@ -60,6 +60,16 @@ typedef int64_t bigtime_t;
 #define NEXUS_PORT_TO_FD         _IOWR(NEXUS_MAGIC, 38, struct nexus_port_to_fd)
 #define NEXUS_PORT_FIND          _IOWR(NEXUS_MAGIC, 12, struct nexus_port_find_req)
 #define NEXUS_GET_NEXT_PORT_FOR_TEAM	_IOWR(NEXUS_MAGIC, 13, struct nexus_get_next_port)
+/* Port namespaces: NEXUS_NS_CREATE mints a keyed session namespace
+ * (broker: janus at login); NEXUS_NS_JOIN moves the calling team into a
+ * namespace it holds the key for. With the ns_enforce module parameter
+ * set, every team starts in its uid namespace and port ids resolve only
+ * inside the team's own namespace. NEXUS_NS_TEAM_INFO reports a team's
+ * kernel-stamped uid, gid, namespace and elevation; the key is never
+ * exposed. */
+#define NEXUS_NS_CREATE        _IOWR(NEXUS_MAGIC, 55, struct nexus_ns_create)
+#define NEXUS_NS_JOIN          _IOW (NEXUS_MAGIC, 56, struct nexus_ns_join)
+#define NEXUS_NS_TEAM_INFO     _IOWR(NEXUS_MAGIC, 57, struct nexus_ns_team_info)
 
 
 #define NEXUS_VREF_MAGIC	'V'
@@ -221,6 +231,31 @@ struct nexus_port_write_caps {
 	uint32_t		flags;
 	int64_t			timeout;
 	/* out */
+	int32_t			ret;
+};
+
+struct nexus_ns_create {
+	/* out: kernel-minted session token, unforgeable */
+	uint32_t		id;
+	uint64_t		key;
+	int32_t			ret;
+};
+
+struct nexus_ns_join {
+	uint32_t		id;
+	uint64_t		key;
+	/* out */
+	int32_t			ret;
+};
+
+struct nexus_ns_team_info {
+	/* in */
+	int32_t			id;
+	/* out: kernel-stamped, never the key */
+	uint32_t		uid;
+	uint32_t		gid;
+	uint32_t		ns_id;
+	int32_t			elevated;
 	int32_t			ret;
 };
 

@@ -96,6 +96,14 @@ struct nexus_team {
 	struct rb_root			threads;
 	struct rb_root			ports;
 
+	/* Namespace the team's port ids resolve in (port_ns.h); 0 while
+	 * enforcement is off. Kernel-stamped cred of the registering
+	 * process; uid 0 teams are elevated and their ports inherit it. */
+	uint32_t				ns_id;
+	uint32_t				uid;
+	uint32_t				gid;
+	bool					elevated;
+
 	struct nexus_thread*	main_thread;
 };
 
@@ -190,6 +198,12 @@ struct nexus_port {
 	char					name[B_OS_NAME_LENGTH];
 	uint32_t				capacity;
 
+	/* Namespace this port's id is visible in, and the creating team's
+	 * elevation; both copied at creation. Id ops on an elevated port
+	 * of a keyed session namespace are denied to non-elevated teams. */
+	uint32_t				ns_id;
+	bool					elevated;
+
 	bool					is_open;
 	/* Unpublished by PORT_DELETE: waiters must give up. */
 	bool					deleted;
@@ -279,7 +293,14 @@ void					nexus_unlock_two_teams(struct nexus_team *a, struct nexus_team *b);
 struct nexus_port*		nexus_port_lookup(port_id id);
 void					nexus_port_put(struct nexus_port *port);
 void					nexus_port_team_teardown(struct nexus_team *team);
-long					nexus_port_find(unsigned long arg);
+long					nexus_port_find(struct nexus_team *team,
+							unsigned long arg);
+void					nexus_port_ns_attach_team(struct nexus_team *team,
+							const struct cred *cred);
+bool					nexus_port_ns_enforced(void);
+long					nexus_ns_create(unsigned long arg);
+long					nexus_ns_join(struct nexus_team *team, unsigned long arg);
+long					nexus_ns_team_info(unsigned long arg);
 long					nexus_port_create(struct nexus_team* team, unsigned long arg);
 long					nexus_get_next_port_for_team(unsigned long arg);
 long					nexus_port_close(struct nexus_port* port);

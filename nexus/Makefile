@@ -1,4 +1,4 @@
-nexus-objs := nexus_core.o port.o vref.o team_ref.o
+nexus-objs := nexus_core.o port.o port_ns.o vref.o team_ref.o
 nexus_node_monitor-objs := node_monitor.o query.o attribute.o index.o volume.o
 obj-m := nexus.o area.o nexus_node_monitor.o
 

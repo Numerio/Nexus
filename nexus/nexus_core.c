@@ -451,14 +451,18 @@ void nexus_unregister_team_exit(nexus_team_notify_fn fn)
 EXPORT_SYMBOL(nexus_unregister_team_exit);
 
 /* Caller holds nexus_main_lock. */
-static struct nexus_team* nexus_team_init_for(pid_t tgid)
+static struct nexus_team* nexus_team_init_for(pid_t tgid,
+	const struct cred *cred)
 {
 	struct nexus_team *team = nexus_team_peek(tgid);
 	unsigned long flags;
 	int ret;
 
 	if (team != NULL) {
-		team->open_count++;
+		/* A pre-created team has had no fd yet: the opener's own
+		 * cred is the one to stamp, not the creator's. */
+		if (team->open_count++ == 0)
+			nexus_port_ns_attach_team(team, cred);
 		pr_debug("nexus: tgid=%d open_count=%d (reuse)\n",
 			tgid, team->open_count);
 		return team;
@@ -474,6 +478,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid)
 	mutex_init(&team->lock);
 	team->ports = RB_ROOT;
 	team->threads = RB_ROOT;
+	nexus_port_ns_attach_team(team, cred);
 
 	team->main_thread = nexus_thread_init(team, team->id, NULL);
 	if (team->main_thread == NULL) {
@@ -501,7 +506,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid)
 /* Caller holds nexus_main_lock. */
 static struct nexus_team* nexus_team_init(void)
 {
-	return nexus_team_init_for(current->tgid);
+	return nexus_team_init_for(current->tgid, current_cred());
 }
 
 /* Caller holds nexus_main_lock. */
@@ -828,7 +833,12 @@ static long nexus_precreate_child_team(pid_t child_pid)
 		return child_pid;
 	}
 
-	child_team = nexus_team_init_for(child_task->tgid);
+	{
+		const struct cred *child_cred = get_task_cred(child_task);
+
+		child_team = nexus_team_init_for(child_task->tgid, child_cred);
+		put_cred(child_cred);
+	}
 	if (child_team == NULL) {
 		put_task_struct(child_task);
 		return B_NO_MEMORY;
@@ -1276,6 +1286,9 @@ static bool nexus_is_port_cmd(unsigned int cmd)
 	case NEXUS_PORT_TO_FD:
 	case NEXUS_PORT_FIND:
 	case NEXUS_GET_NEXT_PORT_FOR_TEAM:
+	case NEXUS_NS_CREATE:
+	case NEXUS_NS_JOIN:
+	case NEXUS_NS_TEAM_INFO:
 		return true;
 	default:
 		return false;
@@ -1438,6 +1451,9 @@ static long nexus_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case NEXUS_PORT_TO_FD:
 	case NEXUS_PORT_FIND:
 	case NEXUS_GET_NEXT_PORT_FOR_TEAM:
+	case NEXUS_NS_CREATE:
+	case NEXUS_NS_JOIN:
+	case NEXUS_NS_TEAM_INFO:
 		mutex_unlock(&team->lock);
 		return nexus_port_dispatch(team, cmd, arg);
 
