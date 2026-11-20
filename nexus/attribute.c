@@ -117,13 +117,7 @@ static void nexus_attr_lock_release(struct attr_lock *lk)
 
 static int check_attr_caps(struct inode *inode, bool need_write)
 {
-	uint32_t caps = nexus_caps_for_inode(inode);
-
-	if (!(caps & NX_FS_HAS_ATTR))
-		return -EOPNOTSUPP;
-	if (need_write && (caps & NX_FS_IS_READONLY))
-		return -EROFS;
-	return 0;
+	return nexus_check_caps(inode, NX_FS_HAS_ATTR, need_write);
 }
 
 

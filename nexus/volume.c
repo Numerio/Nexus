@@ -49,6 +49,19 @@ uint32_t nexus_caps_for_inode(struct inode *inode)
 	return caps;
 }
 
+/* One capability gate: a missing feature answers EOPNOTSUPP, a write
+ * on a read-only mount answers EROFS. */
+int nexus_check_caps(struct inode *inode, uint32_t need_mask, bool need_write)
+{
+	uint32_t caps = nexus_caps_for_inode(inode);
+
+	if (!(caps & need_mask))
+		return -EOPNOTSUPP;
+	if (need_write && (caps & NX_FS_IS_READONLY))
+		return -EROFS;
+	return 0;
+}
+
 int nexus_uuid_for_inode(struct inode *inode, char *out)
 {
 	if (!inode || !inode->i_sb || !out)

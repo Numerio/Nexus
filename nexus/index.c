@@ -65,13 +65,7 @@ static int resolve_target(int target_fd, struct file **filep,
 
 static int check_index_caps(struct inode *inode, bool need_write)
 {
-	uint32_t caps = nexus_caps_for_inode(inode);
-
-	if (!(caps & NX_FS_HAS_QUERY))
-		return -EOPNOTSUPP;
-	if (need_write && (caps & NX_FS_IS_READONLY))
-		return -EROFS;
-	return 0;
+	return nexus_check_caps(inode, NX_FS_HAS_QUERY, need_write);
 }
 
 static int validate_index_name(const char name[256])

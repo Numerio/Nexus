@@ -23,6 +23,7 @@ int  nexus_volume_init(void);
 void nexus_volume_exit(void);
 
 uint32_t nexus_caps_for_inode(struct inode *inode);
+int nexus_check_caps(struct inode *inode, uint32_t need_mask, bool need_write);
 int nexus_uuid_for_inode(struct inode *inode, char *out);
 uint64_t nexus_volume_sentinel_dev(void);
 long nexus_volume_ioctl_query_flags(unsigned long arg);
