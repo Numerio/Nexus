@@ -4,6 +4,7 @@
  */
 
 #include "nexus.h"
+#include "team_ref.h"
 #include "vref.h"
 
 #include <linux/cdev.h>
@@ -544,6 +545,7 @@ static void nexus_team_destroy(struct nexus_team *team)
 	nexus_port_team_teardown(team);
 
 	nexus_vref_team_exit(team->id);
+	nexus_team_ref_team_exit(team->id);
 
 	pr_debug("nexus: team %d destroyed\n", team->id);
 
@@ -1312,6 +1314,17 @@ static long nexus_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	if (nexus_is_port_cmd(cmd) && nexus_caller_known_in_team(team))
 		return nexus_port_dispatch(team, cmd, arg);
 
+	switch (cmd) {
+	case NEXUS_TEAM_CREATE:
+	case NEXUS_TEAM_ACQUIRE:
+	case NEXUS_TEAM_RELEASE:
+	case NEXUS_TEAM_WATCH:
+	case NEXUS_TEAM_COUNT:
+		return nexus_team_ref_ioctl(cmd, arg);
+	default:
+		break;
+	}
+
 	/* Everything below first resolves the caller's own record, under the
 	 * team lock; this is where a thread nexus has not met yet registers
 	 * itself. */
@@ -1803,6 +1816,7 @@ static void nexus_exit(void)
 	}
 	mutex_unlock(&nexus_main_lock);
 
+	nexus_team_ref_exit();
 	nexus_vref_exit();
 	nexus_port_proc_exit();
 	nexus_cleanup_dev(1);

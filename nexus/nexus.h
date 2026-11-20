@@ -481,6 +481,55 @@ struct nexus_index_stat {
 };
 
 
+/* Team references: keyed strong refs on a team, released automatically
+ * when the holder team exits. A count of zero with a registered zero
+ * watch notifies the target so a refcounted host can exit. */
+
+#define NEXUS_TEAM_CREATE   _IOWR(NEXUS_MAGIC, 50, struct nexus_team_ref_create)
+#define NEXUS_TEAM_ACQUIRE  _IOWR(NEXUS_MAGIC, 51, struct nexus_team_ref_op)
+#define NEXUS_TEAM_RELEASE  _IOW (NEXUS_MAGIC, 52, struct nexus_team_ref_op)
+#define NEXUS_TEAM_WATCH    _IOWR(NEXUS_MAGIC, 53, struct nexus_team_ref_watch)
+#define NEXUS_TEAM_COUNT    _IOWR(NEXUS_MAGIC, 54, struct nexus_team_ref_count)
+
+struct nexus_team_ref_create {
+	int32_t		team;	/* in: target team, 0 for the caller's own */
+	/* out */
+	int32_t		ret;
+};
+
+struct nexus_team_ref_op {
+	int32_t		team;
+	uint64_t	key;
+	/* out */
+	int32_t		ret;
+};
+
+#define NEXUS_TEAM_REF_WATCH_DIED	0x1
+#define NEXUS_TEAM_REF_WATCH_ZERO	0x2
+
+struct nexus_team_ref_watch {
+	int32_t		team;
+	int32_t		port;
+	uint32_t	token;
+	uint32_t	events;	/* NEXUS_TEAM_REF_WATCH_*; 0 removes */
+	/* out */
+	int32_t		ret;
+};
+
+struct nexus_team_ref_count {
+	int32_t		team;
+	/* out */
+	int32_t		count;
+	int32_t		ret;
+};
+
+/* Port code and kmsg what values of the kernel-built team-ref messages.
+ * Fields: "team" int32, "reason" int32 on death, "count" int32 on zero. */
+#define B_TEAM_REF_MESSAGE		0x4254524d
+#define B_TEAM_REF_DIED			0x42545244
+#define B_TEAM_REF_UNREFERENCED	0x42545255
+
+
 /* User facing API */
 
 
