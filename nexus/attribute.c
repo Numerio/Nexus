@@ -41,7 +41,7 @@
 
 struct attr_lock {
 	struct hlist_node  node;
-	/* not refcounted — valid only while held */
+	/* not refcounted, valid only while held */
 	struct inode      *inode;
 	char               name[XATTR_NAME_MAX + 1];
 	struct mutex       mutex;
@@ -217,9 +217,8 @@ long nexus_attr_ioctl_dir_open(unsigned long arg)
 		return list_size;
 	}
 
-	if (list_size == 0) {
+	if (list_size == 0)
 		goto build_ctx;
-	}
 
 	list_buf = kmalloc(list_size, GFP_KERNEL);
 	if (!list_buf) {
@@ -511,9 +510,8 @@ long nexus_attr_ioctl_write(unsigned long arg)
 		old_len = vfs_getxattr(&nop_mnt_idmap,
 				       target_file->f_path.dentry, xattr_name,
 				       NULL, 0);
-		if (old_len < 0) {
+		if (old_len < 0)
 			old_len = 4;
-		}
 
 		if (old_len < 4)
 			old_len = 4;

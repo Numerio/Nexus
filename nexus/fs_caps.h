@@ -117,7 +117,7 @@ static const struct fs_cap_alias fs_caps_aliases[] = {
 	{ "overlayfs", "overlay" },
 	{ "nfs4",      "nfs" },
 	{ "smbfs",     "cifs" },
-	{ "bfs",       "befs" },   /* Haiku's name for it */
+	{ "bfs",       "befs" },   /* legacy name */
 	{ 0, 0 }
 };
 

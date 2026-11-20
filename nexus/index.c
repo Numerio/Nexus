@@ -472,11 +472,10 @@ long nexus_index_ioctl_stat(unsigned long arg)
 
 	xret = vfs_getxattr(&nop_mnt_idmap, mpath.dentry, IDX_XATTR_FLAGS,
 			    &le_val, sizeof(le_val));
-	if (xret < 0) {
+	if (xret < 0)
 		req.flags = 0;
-	} else {
+	else
 		req.flags = le32_to_cpu(le_val);
-	}
 
 	ret = vfs_getattr(&mpath, &kst, STATX_MTIME | STATX_CTIME,
 			  AT_STATX_SYNC_AS_STAT);
