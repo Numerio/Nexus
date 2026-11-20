@@ -28,6 +28,7 @@ extern struct hlist_head nexus_teams;
 #include "nexus_private.h"
 #include "vref.h"
 #include "query.h"
+#include "nexus_vfs_compat.h"
 #include "attribute.h"
 #include "index.h"
 #include "volume.h"
@@ -98,12 +99,6 @@ static const char *fsn_mask_str(uint32_t mask)
 	if (buf[0] == '\0') snprintf(buf, sizeof(buf), "0x%x", mask);
 	return buf;
 }
-#endif
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
-#define FD_FILE(f) fd_file(f)
-#else
-#define FD_FILE(f) ((f).file)
 #endif
 
 /* Maximum time we wait for FS_MOVED_TO to arrive after FS_MOVED_FROM.

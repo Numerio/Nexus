@@ -21,53 +21,9 @@
 
 #include "index.h"
 #include "nexus.h"
+#include "nexus_vfs_compat.h"
 #include "volume.h"
 
-/* Linux 7.2 reworked the directory-modification VFS helpers: lookup_one_len()
- * is gone, vfs_mkdir() returns a dentry, vfs_create() takes the parent dentry.
- */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-static inline struct dentry *nexus_lookup_one(const char *name,
-					       struct dentry *base)
-{
-	struct qstr q = QSTR(name);
-
-	return lookup_one(&nop_mnt_idmap, &q, base);
-}
-
-static inline int nexus_vfs_mkdir(struct inode *dir, struct dentry *dentry,
-				   umode_t mode)
-{
-	struct dentry *res;
-
-	res = vfs_mkdir(&nop_mnt_idmap, dir, dentry, mode, NULL);
-	return IS_ERR(res) ? PTR_ERR(res) : 0;
-}
-
-static inline int nexus_vfs_create(struct inode *dir, struct dentry *dentry,
-				    umode_t mode)
-{
-	return vfs_create(&nop_mnt_idmap, dentry, mode, NULL);
-}
-#else
-static inline struct dentry *nexus_lookup_one(const char *name,
-					       struct dentry *base)
-{
-	return lookup_one_len(name, base, strlen(name));
-}
-
-static inline int nexus_vfs_mkdir(struct inode *dir, struct dentry *dentry,
-				   umode_t mode)
-{
-	return vfs_mkdir(&nop_mnt_idmap, dir, dentry, mode);
-}
-
-static inline int nexus_vfs_create(struct inode *dir, struct dentry *dentry,
-				    umode_t mode)
-{
-	return vfs_create(&nop_mnt_idmap, dir, dentry, mode, false);
-}
-#endif
 
 #define idx_err(fmt, ...)  pr_err("nexus_idx: ERROR: " fmt, ##__VA_ARGS__)
 #define idx_warn(fmt, ...) pr_warn("nexus_idx: WARN: "  fmt, ##__VA_ARGS__)
