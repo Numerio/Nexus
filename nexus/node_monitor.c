@@ -211,6 +211,12 @@ struct nexus_listener {
 	uint32_t token;
 	uint32_t flags;
 
+	/* Watcher's credentials and mount idmap, captured at
+	 * START_WATCHING. Delivery is checked against these, never the
+	 * worker's creds. */
+	const struct cred *cred;
+	struct mnt_idmap  *idmap;
+
 	/* Tag-along listener on parent dir for child move events. */
 	bool             is_tagalong;
 	dev_t            tagalong_dev;
@@ -219,6 +225,83 @@ struct nexus_listener {
 	/* Suppress degraded FS_MOVE_SELF when parent tagalong handles it. */
 	bool             tagalong_armed;
 };
+
+/* What the dispatch worker must verify before writing a queued
+ * notification, evaluated with the listener's cred. */
+enum nm_check_kind {
+	NM_CHK_NONE = 0,
+	/* MAY_READ|MAY_EXEC on check_dir: entry created/removed/moved in
+	 * that directory. */
+	NM_CHK_DIR_READ,
+	/* MAY_EXEC along the path to check_node: stat/attr changed. */
+	NM_CHK_REACHABLE,
+};
+
+static void nm_listener_free(struct nexus_listener *listener)
+{
+	if (listener->cred != NULL)
+		put_cred(listener->cred);
+	kfree(listener);
+}
+
+/* MAY_READ|MAY_EXEC on a directory with the overridden cred. */
+static bool nm_cred_can_read_dir(struct mnt_idmap *idmap, struct dentry *dir)
+{
+	if (dir == NULL || d_inode(dir) == NULL)
+		return false;
+	if (capable(CAP_DAC_READ_SEARCH))
+		return true;
+	return inode_permission(idmap, d_inode(dir), MAY_READ | MAY_EXEC) == 0;
+}
+
+/* MAY_EXEC on every directory from the volume root to dentry. */
+static bool nm_cred_reachable(struct mnt_idmap *idmap, struct dentry *dentry)
+{
+	struct dentry *root;
+	struct dentry *d;
+
+	if (dentry == NULL)
+		return false;
+	if (capable(CAP_DAC_READ_SEARCH))
+		return true;
+
+	root = dentry->d_sb ? dentry->d_sb->s_root : NULL;
+	if (root == NULL || dentry == root)
+		return true;
+
+	d = dget_parent(dentry);
+	while (d != NULL) {
+		struct dentry *next;
+
+		if (d_inode(d) != NULL && d != d->d_parent) {
+			if (inode_permission(idmap, d_inode(d), MAY_EXEC)) {
+				dput(d);
+				return false;
+			}
+		}
+		if (d == root) {
+			dput(d);
+			return true;
+		}
+		next = dget_parent(d);
+		dput(d);
+		d = next;
+	}
+	return false;
+}
+
+/* Parent dentry for a delivery check: the event's own dentry parent
+ * when available, else an alias of the parent inode. Caller dputs. */
+static struct dentry *nm_parent_dentry_for_check(struct inode *dir,
+	struct dentry *ev_dentry)
+{
+	if (ev_dentry != NULL && ev_dentry->d_parent != NULL
+	    && d_inode(ev_dentry->d_parent) == dir)
+		return dget(ev_dentry->d_parent);
+	if (dir != NULL)
+		return d_find_any_alias(dir);
+	return NULL;
+}
 
 struct nm_child_vref {
 	struct list_head list;
@@ -297,6 +380,7 @@ struct pending_move {
 	int32_t old_dir_vref_id;   // mark->vref_id from MOVED_FROM; never dropped (mark owns it)
 	int32_t child_vref_id;     // child's vref, minted at MOVED_FROM; mark owns it
 	struct nexus_mark *old_mark; // refcount-held; used to dispatch to source listeners
+	struct dentry *old_parent;   // dget'd source dir for the delivery check
 	dev_t old_device;
 	/* Child identity captured at MOVED_FROM so tag-along listeners on
 	 * the source mark can be filtered on timed-out moves. */
@@ -305,6 +389,19 @@ struct pending_move {
 	unsigned long expires;
 	char old_name[NAME_MAX + 1];
 };
+
+static void nm_pending_move_free(struct pending_move *pm)
+{
+	if (pm->old_mark) {
+		fsnotify_put_mark(&pm->old_mark->fs_mark);
+		pm->old_mark = NULL;
+	}
+	if (pm->old_parent) {
+		dput(pm->old_parent);
+		pm->old_parent = NULL;
+	}
+	kfree(pm);
+}
 
 static struct fsnotify_group *nexus_fsn_group;
 static LIST_HEAD(pending_moves);
@@ -344,9 +441,27 @@ struct deferred_notification {
 	struct list_head list;
 	port_id port;
 	uint32_t token;
+	/* Listener-cred delivery check, run on the worker. cred holds a
+	 * ref; dir/node hold dentry refs when the kind needs them. */
+	const struct cred *cred;
+	struct mnt_idmap  *idmap;
+	enum nm_check_kind check_kind;
+	struct dentry     *check_dir;
+	struct dentry     *check_node;
 	char buffer[KMSG_BUFFER_SIZE];
 	size_t size;
 };
+
+static void nm_notif_release(struct deferred_notification *notif)
+{
+	if (notif->cred != NULL)
+		put_cred(notif->cred);
+	if (notif->check_dir != NULL)
+		dput(notif->check_dir);
+	if (notif->check_node != NULL)
+		dput(notif->check_node);
+	kfree(notif);
+}
 
 // Global dispatch queue. fsnotify callbacks enqueue here and return
 // immediately; a workqueue drains and writes to ports from kthread
@@ -363,7 +478,10 @@ static struct workqueue_struct *nm_dispatch_wq;
 static void nm_dispatch_work(struct work_struct *w);
 static DECLARE_WORK(nm_dispatch_work_item, nm_dispatch_work);
 
-static void queue_notification(struct kmsg_builder *msg, port_id port, uint32_t token)
+static void queue_notification_checked(struct kmsg_builder *msg,
+	port_id port, uint32_t token, const struct cred *cred,
+	struct mnt_idmap *idmap, enum nm_check_kind kind,
+	struct dentry *dir, struct dentry *node)
 {
 	struct deferred_notification *notif;
 	unsigned long flags;
@@ -378,6 +496,20 @@ static void queue_notification(struct kmsg_builder *msg, port_id port, uint32_t 
 	notif->port = port;
 	notif->token = token;
 	notif->size = msg->size;
+	notif->cred = NULL;
+	notif->idmap = idmap;
+	notif->check_kind = NM_CHK_NONE;
+	notif->check_dir = NULL;
+	notif->check_node = NULL;
+
+	if (cred != NULL) {
+		notif->cred = get_cred(cred);
+		notif->check_kind = kind;
+		if (dir != NULL)
+			notif->check_dir = dget(dir);
+		if (node != NULL)
+			notif->check_node = dget(node);
+	}
 
 	kmsg_finalize(msg, port, token);
 	memcpy(notif->buffer, msg->buffer, msg->size);
@@ -396,10 +528,63 @@ static void queue_notification(struct kmsg_builder *msg, port_id port, uint32_t 
 	if (over_cap) {
 		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
 			nm_vref_drop_op);
-		kfree(notif);
+		nm_notif_release(notif);
 		nm_warn("dispatch queue full (>%u); dropping notification\n",
 			NM_DISPATCH_MAX_DEPTH);
 	}
+}
+
+/* Worker-side per-directory visibility cache, valid within one drain
+ * batch. The worker is single-threaded (max_active 1). */
+static struct dentry *nm_chk_cache_dir;
+static const struct cred *nm_chk_cache_cred;
+static bool nm_chk_cache_ok;
+
+static void nm_chk_cache_reset(void)
+{
+	if (nm_chk_cache_dir != NULL) {
+		dput(nm_chk_cache_dir);
+		nm_chk_cache_dir = NULL;
+	}
+	nm_chk_cache_cred = NULL;
+}
+
+/* A notification with no listener cred is never delivered: every
+ * queued event comes from a listener captured at START_WATCHING. */
+static bool nm_dispatch_check(struct deferred_notification *notif)
+{
+	const struct cred *old;
+	bool ok;
+
+	if (notif->cred == NULL)
+		return false;
+	if (notif->check_kind == NM_CHK_NONE)
+		return true;
+
+	if (notif->check_kind == NM_CHK_DIR_READ) {
+		if (notif->check_dir == NULL)
+			return false;
+		if (nm_chk_cache_dir == notif->check_dir
+		    && nm_chk_cache_cred == notif->cred)
+			return nm_chk_cache_ok;
+	} else if (notif->check_node == NULL) {
+		return false;
+	}
+
+	old = override_creds(notif->cred);
+	if (notif->check_kind == NM_CHK_DIR_READ)
+		ok = nm_cred_can_read_dir(notif->idmap, notif->check_dir);
+	else
+		ok = nm_cred_reachable(notif->idmap, notif->check_node);
+	revert_creds(old);
+
+	if (notif->check_kind == NM_CHK_DIR_READ) {
+		nm_chk_cache_reset();
+		nm_chk_cache_dir = dget(notif->check_dir);
+		nm_chk_cache_cred = notif->cred;
+		nm_chk_cache_ok = ok;
+	}
+	return ok;
 }
 
 static void nm_dispatch_work(struct work_struct *w)
@@ -421,6 +606,13 @@ static void nm_dispatch_work(struct work_struct *w)
 		if (!notif)
 			break;
 
+		if (!nm_dispatch_check(notif)) {
+			nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
+				nm_vref_drop_op);
+			nm_notif_release(notif);
+			continue;
+		}
+
 		nm_grant_vrefs_in_kmsg(notif->buffer, notif->size,
 			nexus_port_team_of(notif->port));
 		nexus_write_port(notif->port, B_NODE_MONITOR,
@@ -430,8 +622,10 @@ static void nm_dispatch_work(struct work_struct *w)
 #endif
 		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
 			nm_vref_drop_op);
-		kfree(notif);
+		nm_notif_release(notif);
 	}
+
+	nm_chk_cache_reset();
 }
 
 static void send_queued_notifications(void)
@@ -444,6 +638,8 @@ struct listener_snapshot {
 	port_id port;
 	uint32_t token;
 	uint32_t flags;
+	const struct cred *cred;
+	struct mnt_idmap  *idmap;
 	bool    is_tagalong;
 	dev_t   tagalong_dev;
 	ino_t   tagalong_ino;
@@ -457,10 +653,22 @@ listener_snap_copy(struct listener_snapshot *s,
 	s->port = l->port;
 	s->token = l->token;
 	s->flags = l->flags;
+	s->cred = l->cred ? get_cred(l->cred) : NULL;
+	s->idmap = l->idmap;
 	s->is_tagalong = l->is_tagalong;
 	s->tagalong_dev = l->tagalong_dev;
 	s->tagalong_ino = l->tagalong_ino;
 	s->tagalong_armed = l->tagalong_armed;
+}
+
+static void listener_snaps_free(struct listener_snapshot *snap, int count)
+{
+	int i;
+
+	for (i = 0; snap != NULL && i < count; i++)
+		if (snap[i].cred != NULL)
+			put_cred(snap[i].cred);
+	kfree(snap);
 }
 
 /* Synchronous send used by the attr path
@@ -589,9 +797,11 @@ static void dispatch_pending_move_from_only(struct pending_move *pm)
 			kmsg_add_string(&msg, "name", pm->old_name);
 			kmsg_add_string(&msg, "from name", pm->old_name);
 		}
-		queue_notification(&msg, snap[i].port, snap[i].token);
+		queue_notification_checked(&msg, snap[i].port, snap[i].token,
+			snap[i].cred, snap[i].idmap, NM_CHK_DIR_READ,
+			pm->old_parent, NULL);
 	}
-	kfree(snap);
+	listener_snaps_free(snap, count);
 }
 
 /* Caller must hold move_lock. Expired entries move to @expired, to be
@@ -615,10 +825,8 @@ static void flush_expired_moves(struct list_head *expired)
 
 	list_for_each_entry_safe(pm, tmp, expired, list) {
 		dispatch_pending_move_from_only(pm);
-		if (pm->old_mark)
-			fsnotify_put_mark(&pm->old_mark->fs_mark);
 		list_del(&pm->list);
-		kfree(pm);
+		nm_pending_move_free(pm);
 	}
 }
 
@@ -692,7 +900,7 @@ static void nexus_mark_free(struct fsnotify_mark *fs_mark)
 		nm_dbg("nexus_mark_free: freeing listener port=%d token=%u\n",
 			listener->port, listener->token);
 		list_del(&listener->list);
-		kfree(listener);
+		nm_listener_free(listener);
 #if NEXUS_NM_DEBUG
 		atomic_dec(&stat_watches);
 #endif
@@ -1053,7 +1261,9 @@ out:
 
 static noinline void nm_queue_move_out(dev_t device, int32_t from_dir,
 	const char *from_name, int32_t to_dir, const char *to_name,
-	int32_t child, port_id port, uint32_t token)
+	int32_t child, port_id port, uint32_t token,
+	const struct cred *cred, struct mnt_idmap *idmap,
+	struct dentry *check_dir)
 {
 	char buf[KMSG_BUFFER_SIZE];
 	struct kmsg_builder msg;
@@ -1073,7 +1283,8 @@ static noinline void nm_queue_move_out(dev_t device, int32_t from_dir,
 			(int64_t)child);
 	kmsg_add_string(&msg, "name", to_name);
 	kmsg_add_string(&msg, "from name", from_name);
-	queue_notification(&msg, port, token);
+	queue_notification_checked(&msg, port, token, cred, idmap,
+		NM_CHK_DIR_READ, check_dir, NULL);
 }
 
 /* A move from an unwatched dir reaches the destination as FS_MOVED_TO,
@@ -1163,6 +1374,8 @@ static void nm_handle_rename(struct fsnotify_group *group,
 		spin_unlock_irqrestore(&mark->lock, flags);
 
 		if (snap) {
+			struct dentry *rename_parent = dget_parent(moved);
+
 			for (i = 0; i < count; i++) {
 				if (snap[i].is_tagalong
 				    && (snap[i].tagalong_dev != minode->i_sb->s_dev
@@ -1175,9 +1388,11 @@ static void nm_handle_rename(struct fsnotify_group *group,
 				nm_queue_move_out(mark->device, from_vref,
 					old_name, mark->vref_id, new_name,
 					child_vref, snap[i].port,
-					snap[i].token);
+					snap[i].token, snap[i].cred,
+					snap[i].idmap, rename_parent);
 			}
-			kfree(snap);
+			dput(rename_parent);
+			listener_snaps_free(snap, count);
 		}
 		nexus_vref_drop_kernel_ref(from_vref);
 	}
@@ -1254,6 +1469,11 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	bool parent_in_iter = false;
 	bool old_mark_in_iter = false;
 
+	struct dentry *parent_dentry = nm_parent_dentry_for_check(dir,
+		ev_dentry);
+	struct dentry *node_dentry = ev_dentry ? dget(ev_dentry)
+		: (inode ? d_find_any_alias(inode) : NULL);
+	struct dentry *move_old_parent = NULL;
 	struct nexus_mark *move_old_mark = NULL;
 	int32_t move_from_dir_vref_id = -1;
 	int32_t move_to_dir_vref_id = -1;
@@ -1274,8 +1494,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			strscpy(move_old_name, pm->old_name, sizeof(move_old_name));
 			move_old_mark = pm->old_mark;
 			pm->old_mark = NULL;
+			move_old_parent = pm->old_parent;
+			pm->old_parent = NULL;
 			list_del(&pm->list);
-			kfree(pm);
+			nm_pending_move_free(pm);
 		}
 		spin_unlock_irqrestore(&move_lock, mflags);
 	}
@@ -1464,8 +1686,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					kmsg_add_noderef(&msg, "virtual:node",
 						sentinel, (int64_t)victim);
 					kmsg_add_string(&msg, "name", name);
-					queue_notification(&msg, snap[i].port,
-						snap[i].token);
+					queue_notification_checked(&msg, snap[i].port,
+						snap[i].token, snap[i].cred, snap[i].idmap,
+						NM_CHK_DIR_READ, parent_dentry, NULL);
 					if (snap[i].is_tagalong)
 						nm_mark_unlink_reported(vdev, vino);
 				}
@@ -1525,7 +1748,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						sentinel, (int64_t)child_vref_id);
 				if (name && name[0])
 					kmsg_add_string(&msg, "name", name);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_DIR_READ, parent_dentry, NULL);
 			}
 
 			/* FS_DELETE_SELF only comes at eviction, so tell a
@@ -1568,7 +1792,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						sentinel, (int64_t)child_vref_id);
 				if (name && name[0])
 					kmsg_add_string(&msg, "name", name);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_DIR_READ, parent_dentry, NULL);
 				if (snap[i].is_tagalong)
 					nm_mark_unlink_reported(
 						snap[i].tagalong_dev,
@@ -1617,7 +1842,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					nm_queue_move_out(device, old_dir_vref,
 						name, mv_dest_vref_id,
 						mv_new->name, move_child_vref,
-						port, token);
+						port, token, snap[i].cred,
+						snap[i].idmap, parent_dentry);
 					continue;
 				}
 
@@ -1631,6 +1857,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						pm->old_dir_vref_id = old_dir_vref;
 						pm->child_vref_id = move_child_vref;
 						pm->old_mark = mark;
+						pm->old_parent = parent_dentry
+							? dget(parent_dentry)
+							: NULL;
 						pm->old_device = device;
 						pm->child_device = inode
 							? inode->i_sb->s_dev : 0;
@@ -1701,7 +1930,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					kmsg_add_string(&msg, "name", name);
 				if (old_name[0])
 					kmsg_add_string(&msg, "from name", old_name);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_DIR_READ, parent_dentry, NULL);
 			}
 
 			/* Haiku semantics: filesystem drivers (e.g. BFS) emit
@@ -1731,7 +1961,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					kmsg_add_noderef(&msg, "virtual:node",
 						sentinel, (int64_t)target_vref);
 				kmsg_add_int32(&msg, "fields", (int32_t)fields);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
 			/* FS_ATTRIB covers chmod/chown/utime AND setxattr at the
@@ -1759,7 +1990,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						sentinel, (int64_t)target_vref);
 				kmsg_add_int32(&msg, "fields",
 					(int32_t)stat_fields);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
 			// FS_ATTRIB with B_WATCH_ATTR is intentionally NOT
@@ -1789,7 +2021,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						sentinel, (int64_t)target_vref);
 				kmsg_add_int32(&msg, "fields",
 					B_STAT_SIZE | B_STAT_MODIFICATION_TIME);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
 			// FS_MOVE_SELF -> B_ENTRY_MOVED for the watched node
@@ -1826,7 +2059,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						sentinel, (int64_t)target_vref);
 				if (name && name[0])
 					kmsg_add_string(&msg, "name", name);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
 			// FS_DELETE_SELF -> B_ENTRY_REMOVED for the watched node
@@ -1860,7 +2094,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						sentinel, (int64_t)target_vref);
 				if (name && name[0])
 					kmsg_add_string(&msg, "name", name);
-				queue_notification(&msg, port, token);
+				queue_notification_checked(&msg, port, token,
+				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 		}
 
@@ -1872,7 +2107,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			nexus_vref_drop_kernel_ref(mv_dest_vref_id);
 		kfree(mv_new);
 
-		kfree(snap);
+		listener_snaps_free(snap, snap_count);
 		snap = NULL;
 	}
 
@@ -1969,9 +2204,11 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					if (name && name[0])
 						kmsg_add_string(&msg2, "name",
 							name);
-					queue_notification(
+					queue_notification_checked(
 						&msg2, psnap[pi].port,
-						psnap[pi].token);
+						psnap[pi].token,
+						psnap[pi].cred, psnap[pi].idmap,
+						NM_CHK_DIR_READ, parent_dentry, NULL);
 				}
 
 				if (mask & FS_DELETE) {
@@ -2010,9 +2247,11 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					if (name && name[0])
 						kmsg_add_string(&msg2, "name",
 							name);
-					queue_notification(
+					queue_notification_checked(
 						&msg2, psnap[pi].port,
-						psnap[pi].token);
+						psnap[pi].token,
+						psnap[pi].cred, psnap[pi].idmap,
+						NM_CHK_DIR_READ, parent_dentry, NULL);
 				}
 
 				// Parent-walk MOVED_FROM -> B_ENTRY_REMOVED.
@@ -2036,7 +2275,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						kmsg_add_noderef(&msg2, "virtual:node", sentinel, (int64_t)cvref);
 					if (name && name[0])
 						kmsg_add_string(&msg2, "name", name);
-					queue_notification(&msg2, psnap[pi].port, psnap[pi].token);
+					queue_notification_checked(&msg2, psnap[pi].port,
+						psnap[pi].token, psnap[pi].cred,
+						psnap[pi].idmap, NM_CHK_DIR_READ,
+						parent_dentry, NULL);
 				}
 
 				// Parent-walk MOVED_TO -> B_ENTRY_CREATED.
@@ -2059,7 +2301,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						kmsg_add_noderef(&msg2, "virtual:node", sentinel, (int64_t)cvref);
 					if (name && name[0])
 						kmsg_add_string(&msg2, "name", name);
-					queue_notification(&msg2, psnap[pi].port, psnap[pi].token);
+					queue_notification_checked(&msg2, psnap[pi].port,
+						psnap[pi].token, psnap[pi].cred,
+						psnap[pi].idmap, NM_CHK_DIR_READ,
+						parent_dentry, NULL);
 				}
 
 			/* BeOS B_WATCH_CHILDREN delivered child create/delete/move
@@ -2073,7 +2318,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			if (pdel_child_taken && pdel_child_vref_id >= 0)
 				nexus_vref_drop_kernel_ref(pdel_child_vref_id);
 
-			kfree(psnap);
+			listener_snaps_free(psnap, psnap_count);
 		}
 		if (parent_mark)
 			fsnotify_put_mark(&parent_mark->fs_mark);
@@ -2157,13 +2402,20 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				kmsg_add_string(&msg, "name", name);
 			if (move_old_name[0])
 				kmsg_add_string(&msg, "from name", move_old_name);
-			queue_notification(&msg, ssnap[si].port,
-				ssnap[si].token);
+			queue_notification_checked(&msg, ssnap[si].port,
+				ssnap[si].token, ssnap[si].cred, ssnap[si].idmap,
+				NM_CHK_DIR_READ, move_old_parent, NULL);
 		}
-		kfree(ssnap);
+		listener_snaps_free(ssnap, scount);
 		fsnotify_put_mark(&move_old_mark->fs_mark);
 		move_old_mark = NULL;
 	}
+	if (move_old_parent)
+		dput(move_old_parent);
+	if (parent_dentry)
+		dput(parent_dentry);
+	if (node_dentry)
+		dput(node_dentry);
 
 	send_queued_notifications();
 	return 0;
@@ -2347,6 +2599,14 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 	if (req.port < 0)
 		return -EINVAL;
 
+	/* Events and vref grants go to the port's owner: it must be the
+	 * caller's own team, never a victim's. */
+	if (nexus_port_team_of((uint32_t)req.port) != current->tgid) {
+		nm_err("nexus_start_watching: port %d not owned by %d(%s)\n",
+			req.port, current->tgid, current->comm);
+		return -EPERM;
+	}
+
 	if (req.fd < 0) {
 		if (req.flags == B_WATCH_MOUNT) {
 			nm_dbg("nexus_start_watching: B_WATCH_MOUNT handled in userspace\n");
@@ -2415,6 +2675,8 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 	listener->port = req.port;
 	listener->token = req.token;
 	listener->flags = req.flags;
+	listener->cred = get_current_cred();
+	listener->idmap = mnt_idmap(file->f_path.mnt);
 
 	// Acquire the userspace-supplied vref id rather than re-mint via
 	// nexus_vref_create_from_file (exportfs_encode_fh + GFP_KERNEL alloc).
@@ -2590,6 +2852,9 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 					tagalong->port = req.port;
 					tagalong->token = req.token;
 					tagalong->flags = B_WATCH_NAME;
+					tagalong->cred = get_current_cred();
+					tagalong->idmap =
+						mnt_idmap(file->f_path.mnt);
 					tagalong->is_tagalong = true;
 					tagalong->tagalong_dev =
 						inode->i_sb->s_dev;
@@ -2713,7 +2978,7 @@ static int nexus_stop_watching(struct nexus_unwatch_fd __user *exchange)
 				nm_dbg("nexus_stop_watching: removing listener port=%d token=%u\n",
 					listener->port, listener->token);
 				list_del(&listener->list);
-				kfree(listener);
+				nm_listener_free(listener);
 				found = 1;
 #if NEXUS_NM_DEBUG
 				atomic_dec(&stat_watches);
@@ -2831,7 +3096,7 @@ static int nexus_stop_notifying(struct nexus_stop_notifying __user *exchange)
 				nm_dbg("nexus_stop_notifying: removing listener from mark dev=%u ino=%lu\n",
 					(unsigned)mark->device, (unsigned long)mark->inode);
 				list_del(&listener->list);
-				kfree(listener);
+				nm_listener_free(listener);
 				removed++;
 #if NEXUS_NM_DEBUG
 				atomic_dec(&stat_watches);
@@ -3086,7 +3351,7 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 		notify_attr_changed(&tmp_listener, device,
 			node_vref_id, -1, stripped_name, cause);
 	}
-	kfree(snap);
+	listener_snaps_free(snap, snap_count);
 
 	fsnotify_put_mark(fs_mark);
 }
@@ -3127,7 +3392,7 @@ static void node_monitor_team_exit(pid_t team)
 				(uint32_t)listener->port);
 			if (owner == team || owner <= 0) {
 				list_del(&listener->list);
-				kfree(listener);
+				nm_listener_free(listener);
 			}
 		}
 		if (list_empty(&mark->listeners)) {
@@ -3316,12 +3581,8 @@ static void __exit nexus_node_monitor_exit(void)
 	spin_lock_irqsave(&move_lock, flags);
 	list_for_each_entry_safe(pm, tmp, &pending_moves, list) {
 		/* old_dir_vref_id is mark->vref_id — do not drop */
-		if (pm->old_mark) {
-			fsnotify_put_mark(&pm->old_mark->fs_mark);
-			pm->old_mark = NULL;
-		}
 		list_del(&pm->list);
-		kfree(pm);
+		nm_pending_move_free(pm);
 	}
 	spin_unlock_irqrestore(&move_lock, flags);
 
