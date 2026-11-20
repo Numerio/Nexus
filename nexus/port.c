@@ -1377,9 +1377,8 @@ long nexus_port_info(struct nexus_port* port, struct nexus_port_info* info)
 
 	memset(&message_info, 0, sizeof(message_info));
 
-	if (info == NULL) {
+	if (info == NULL)
 		return B_BAD_VALUE;
-	}
 
 	mutex_lock(&port->lock);
 	if (port->deleted || (!port->is_open && port->read_count == 0)
@@ -1395,9 +1394,8 @@ long nexus_port_info(struct nexus_port* port, struct nexus_port_info* info)
 	message_info.total_count = port->total_count;
 	mutex_unlock(&port->lock);
 
-	if (copy_to_user(info, &message_info, sizeof(*info))) {
+	if (copy_to_user(info, &message_info, sizeof(*info)))
 		return B_BAD_VALUE;
-	}
 
 	return B_OK;
 }
@@ -1413,9 +1411,8 @@ long nexus_port_message_info(struct nexus_port* port,
 
 	memset(&message_info, 0, sizeof(message_info));
 
-	if (info == NULL || timeout < 0) {
+	if (info == NULL || timeout < 0)
 		return B_BAD_VALUE;
-	}
 
 	flags &= B_RELATIVE_TIMEOUT | B_ABSOLUTE_TIMEOUT;
 
@@ -1443,9 +1440,8 @@ long nexus_port_message_info(struct nexus_port* port,
 	message_info.sender_team = buf->sender_team;
 	mutex_unlock(&port->lock);
 
-	if (copy_to_user(info, &message_info, sizeof(*info))) {
+	if (copy_to_user(info, &message_info, sizeof(*info)))
 		return B_BAD_VALUE;
-	}
 
 	return B_OK;
 }

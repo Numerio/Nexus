@@ -2,13 +2,9 @@
 /*
  * Copyright 2026, Dario Casalinuovo. All rights reserved.
  *
- * PNS01 port namespace table core; see port_ns.h for the rules.
- *
- * Pure mechanics: no kernel headers, no locks (the kernel caller
- * serializes access to the table). Slot index + 1 is the
- * namespace id, so id 0 stays "none" and freed slots recycle; uid
- * namespaces are found by (owner_uid, key == 0), session namespaces
- * only by id + key.
+ * Port namespace table core; see port_ns.h for the rules. No kernel
+ * headers and no locks, the kernel caller serializes access. Slot index + 1
+ * is the namespace id, so 0 stays "none" and freed slots recycle.
  */
 
 #include "port_ns.h"
