@@ -350,11 +350,9 @@ struct nexus_mark {
 	struct list_head children_vrefs;
 	spinlock_t       children_vrefs_lock;
 
-	/* Write-dirty bit (BFS bfs_free_cookie parity). Set by FS_MODIFY,
-	 * cleared on FS_CLOSE_WRITE emit. Suppresses CLOSE_WRITE ->
-	 * B_STAT_CHANGED when no bytes were actually written between
-	 * opens (e.g. BNode O_RDWR for attr access with no data write).
-	 * Guarded by mark->lock. */
+	/* Write-dirty bit. Set by FS_MODIFY, cleared on FS_CLOSE_WRITE emit, so
+	 * a writable open that wrote nothing (attr access) sends no
+	 * B_STAT_CHANGED. Guarded by mark->lock. */
 	bool             write_dirty;
 
 	/* Last-seen stat of the watched inode, diffed on FS_ATTRIB to build
@@ -470,9 +468,9 @@ static void nm_notif_release(struct deferred_notification *notif)
 static LIST_HEAD(nm_dispatch_queue);
 static DEFINE_SPINLOCK(nm_dispatch_lock);
 static unsigned int nm_dispatch_depth;
-// Cap on outstanding notifications. Past this, new ones are dropped at
-// queue time. Tracker treats missed node-monitor events as a "lost some,
-// rescan if you care" signal — better than runaway queue + OOM.
+// Cap on outstanding notifications. Past this, new ones are dropped at queue
+// time. Tracker treats a missed event as "lost some, rescan if you care",
+// which beats a runaway queue and OOM.
 #define NM_DISPATCH_MAX_DEPTH 2048
 static struct workqueue_struct *nm_dispatch_wq;
 static void nm_dispatch_work(struct work_struct *w);
@@ -853,7 +851,7 @@ static void pending_move_flush_work_fn(struct work_struct *work)
 }
 
 /* Drop vref refs before fsnotify_destroy_mark defers nexus_mark_free.
- * Idempotent — nexus_mark_free's later drop is a no-op. */
+ * Idempotent, nexus_mark_free's later drop is a no-op. */
 static void nexus_mark_drop_vrefs_eagerly(struct nexus_mark *mark)
 {
 	struct nm_child_vref *cv, *cv_tmp;
@@ -967,9 +965,9 @@ static int32_t nm_mark_lookup_child_vref(struct nexus_mark *mark,
 	return id;
 }
 
-/* Pin the child's live path (dentry + vfsmount). The dentry is d_move'd
- * in place on rename, so the vref resolves across moves (the source-pose
- * linger fix). Sleepable — takes fd_map_lock. */
+/* Pin the child's live path (dentry + vfsmount). The dentry is d_move'd in
+ * place on rename, so the vref resolves across moves. Sleepable, takes
+ * fd_map_lock. */
 static int32_t nm_child_vref_mint(struct nexus_mark *mark,
 	struct dentry *ev_dentry, struct vfsmount *ev_mnt,
 	struct inode *inode, const char *name)
@@ -1069,13 +1067,10 @@ static int32_t nm_node_vref_for_event(struct nexus_mark *mark,
 }
 
 
-/* Dir-side equivalent: when an event fires on a directory mark, the
- * parent inode is the watched mark itself, so reuse mark->vref_id.
- * Userspace stores the watch fd's vref id at start_watching time and
- * compares incoming notifications by node_ref equality; without this dedup
- * every emitted "virtual:directory" carried a different vref id than the one
- * Tracker holds, so the dirNode != targetModel->NodeRef() guard in
- * BPoseView::FSNotification dropped every CREATE/DELETE/MOVED. */
+/* Dir-side equivalent: an event on a directory mark reuses mark->vref_id.
+ * Userspace compares incoming notifications with the watch fd's vref id by
+ * node_ref equality, so a fresh id would make it drop every CREATE, DELETE
+ * and MOVED. */
 static inline int32_t nm_dir_vref_for_event(struct nexus_mark *mark,
 	struct inode *dir)
 {
@@ -1559,13 +1554,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			listener_snap_copy(&snap[i], l);
 			i++;
 		}
-		/* Write-dirty tracking (BFS bfs_free_cookie parity).
-		 * FS_MODIFY → set dirty; FS_CLOSE_WRITE → emit STAT_CHANGED
-		 * only if dirty, then clear. Linux fires FS_CLOSE_WRITE on
-		 * every writable-fd close (BNode opens O_RDWR for attr
-		 * access then closes without writing) — without this
-		 * filter, every attr access on a B_WATCH_STAT'd file
-		 * produces a self-talk STAT notification. */
+		/* Write-dirty tracking: FS_MODIFY sets it, FS_CLOSE_WRITE emits
+		 * STAT_CHANGED only if set, then clears it. Linux fires
+		 * FS_CLOSE_WRITE on every writable close, so a bare attr access
+		 * would otherwise cause a self-talk STAT notification. */
 		bool close_write_emit = false;
 		bool rename_served = false;
 		if ((mask & FS_MOVED_TO) && mark->rename_ino == ino) {
@@ -1593,11 +1585,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			struct nm_stat_snap cur;
 			bool have = false, unlock = false;
 
-			if (inode_is_locked(inode)) {
+			if (inode_is_locked(inode))
 				have = true;
-			} else if (inode_trylock_shared(inode)) {
+			else if (inode_trylock_shared(inode))
 				have = unlock = true;
-			}
 			if (have) {
 				nm_stat_read(inode, &cur);
 				if (unlock)
@@ -1769,10 +1760,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 							"virtual:directory omitted\n");
 				}
 
-				/* Taken per listener, the first one got the id
-				 * and the rest got -1, so their "virtual:node"
-				 * field went missing; BPathMonitor drops any
-				 * removal message lacking it. */
+				/* Taken per listener, every message needs the id:
+				 * BPathMonitor drops a removal lacking "virtual:node". */
 				if (!del_child_taken) {
 					del_child_vref_id =
 						nm_mark_take_or_mint_child_vref(mark,
@@ -1809,9 +1798,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				int32_t move_child_vref;
 				bool armed = false;
 				LIST_HEAD(expired);
-				/* nm_dir_vref_for_event returns mark->vref_id
-				 * (not a freshly-minted ref), so we never drop
-				 * it here — the mark owns its lifetime. */
+				/* nm_dir_vref_for_event returns mark->vref_id, not a
+				 * new ref, so it is not dropped here. */
 				if (dir)
 					old_dir_vref = nm_dir_vref_for_event(mark, dir);
 
@@ -1934,16 +1922,13 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_DIR_READ, parent_dentry, NULL);
 			}
 
-			/* Haiku semantics: filesystem drivers (e.g. BFS) emit
-			 * B_STAT_CHANGED on write only periodically and only with
-			 * B_STAT_INTERIM_UPDATE; the final size/mtime delivery
-			 * happens on close. Linux fsnotify fires FS_MODIFY per
-			 * write, so we must gate this on B_WATCH_INTERIM_STAT —
-			 * otherwise listeners that didn't opt in (Tracker) get
-			 * a flood that becomes a self-feedback loop when the
-			 * writer is itself a listener of the same node. The
-			 * FS_CLOSE_WRITE branch below remains the "writer done"
-			 * delivery. */
+			/* Legacy drivers emit B_STAT_CHANGED on write only
+			 * periodically and with B_STAT_INTERIM_UPDATE, the final
+			 * size/mtime comes on close. FS_MODIFY fires per write, so it
+			 * is gated on B_WATCH_INTERIM_STAT, or listeners that did not
+			 * opt in (Tracker) get a flood and a feedback loop when the
+			 * writer also listens on the node. FS_CLOSE_WRITE below is the
+			 * "writer done" delivery. */
 			if ((mask & FS_MODIFY) && (lflags & B_WATCH_STAT)
 			    && (lflags & B_WATCH_INTERIM_STAT)) {
 				char buf[KMSG_BUFFER_SIZE];
@@ -1965,15 +1950,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
-			/* FS_ATTRIB covers chmod/chown/utime AND setxattr at the
-			 * same Linux bit. Both genuinely change inode ctime, so
-			 * emitting B_STAT_CHANGED here is correct for both cases —
-			 * an xattr write produces a (slightly redundant) STAT in
-			 * addition to whatever B_ATTR_CHANGED channel exists. The
-			 * previous self-talk concern was killed by the dirty-bit
-			 * filter on FS_CLOSE_WRITE + the parent-walk dispatch
-			 * removal + the FS_MODIFY INTERIM gate; FS_ATTRIB alone
-			 * doesn't loop because handlers re-stat (no event). */
+			/* FS_ATTRIB covers chmod/chown/utime and setxattr. All change
+			 * ctime, so B_STAT_CHANGED is right for each, at worst slightly
+			 * redundant next to B_ATTR_CHANGED. It does not loop because
+			 * handlers re-stat without raising an event. */
 			/* Unlink's nlink drop is not a stat change. */
 			if ((mask & FS_ATTRIB) && (lflags & B_WATCH_STAT)
 			    && stat_send) {
@@ -1994,18 +1974,14 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
-			// FS_ATTRIB with B_WATCH_ATTR is intentionally NOT
-			// handled here.  Attribute-change notifications are
-			// emitted directly from attribute.c's write/remove/
-			// rename ioctls via nexus_nm_notify_xattr, which
-			// carries the real attribute name.  Foreign setxattr
-			// (outside our API) is intentionally not observed.
+			// FS_ATTRIB with B_WATCH_ATTR is not handled here. Attribute
+			// changes are emitted by attribute.c via nexus_nm_notify_xattr,
+			// which has the real attribute name. Foreign setxattr is not
+			// observed.
 
-			// FS_CLOSE_WRITE -> B_STAT_CHANGED.  Linux fires this
-			// once when a writer closes a file; the matching Haiku
-			// semantic is a final size+mtime update.  FS_MODIFY covers
-			// per-write churn; this branch is the "writer done" hint
-			// that many editor-save flows depend on.
+			// FS_CLOSE_WRITE -> B_STAT_CHANGED. Linux fires it once when a
+			// writer closes, matching the final size+mtime update. FS_MODIFY
+			// covers per-write churn.
 			if ((mask & FS_CLOSE_WRITE) && close_write_emit
 			    && (lflags & B_WATCH_STAT)) {
 				char buf[KMSG_BUFFER_SIZE];
@@ -2025,13 +2001,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
-			// FS_MOVE_SELF -> B_ENTRY_MOVED for the watched node
-			// itself.  Linux fires this on the inode after a rename;
-			// we don't get the from-name from fsnotify here (it was
-			// delivered earlier via FS_MOVED_FROM on the old parent
-			// mark, if any).  Emit a degraded B_ENTRY_MOVED with the
-			// post-move location populated and from-info left empty;
-			// receivers re-resolve from there.
+			// FS_MOVE_SELF -> B_ENTRY_MOVED for the watched node itself.
+			// fsnotify gives no from-name here, so emit it degraded with
+			// the post-move location and no from-info. Receivers
+			// re-resolve from there.
 			if ((mask & FS_MOVE_SELF) && (lflags & B_WATCH_NAME)
 			    && !snap[i].tagalong_armed) {
 				char buf[KMSG_BUFFER_SIZE];
@@ -2064,10 +2037,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			}
 
 			// FS_DELETE_SELF -> B_ENTRY_REMOVED for the watched node
-			// itself.  Receivers of B_WATCH_NAME on a file get this
-			// when the file disappears; previously only
-			// B_WATCH_DIRECTORY parent watchers got DELETE
-			// notifications about their children.
+			// itself, for B_WATCH_NAME receivers on a file.
 			if ((mask & FS_DELETE_SELF) && (lflags & B_WATCH_NAME)
 			    && (S_ISDIR(inode->i_mode)
 				|| !READ_ONCE(mark->unlink_reported))) {
@@ -2307,12 +2277,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						parent_dentry, NULL);
 				}
 
-			/* BeOS B_WATCH_CHILDREN delivered child create/delete/move
-			 * only — never per-write stat updates from grandchildren up
-			 * the tree. The MODIFY/ATTRIB/CLOSE_WRITE -> B_STAT_CHANGED
-			 * parent-walk dispatches were the dominant amplifier in the
-			 * STAT storm. Listeners that want a child's stat should
-			 * install a per-file watch, not rely on parent fan-out. */
+			/* B_WATCH_CHILDREN reports child create/delete/move only, never
+			 * per-write stat updates from grandchildren. Listeners that
+			 * want a child's stat install a per-file watch. */
 		}
 
 			if (pdel_child_taken && pdel_child_vref_id >= 0)
@@ -2437,10 +2404,9 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 
 	mutex_lock(&find_or_create_mutex);
 
-	/* Use our own marks_hash (authoritative) instead of fsnotify's
-	 * find_mark — the upstream helper has shifted args across kernel
-	 * versions and silently misses on 6.12, leaking a fresh mark per
-	 * call. */
+	/* Use our own marks_hash instead of fsnotify's find_mark, whose args
+	 * shift across kernel versions and which silently misses on 6.12,
+	 * leaking a fresh mark per call. */
 	struct nexus_mark *existing;
 	uint32_t h = hash_dev_ino(inode->i_sb->s_dev, inode->i_ino);
 	unsigned long hflags;
@@ -2488,13 +2454,10 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 		(unsigned)mark->device, (unsigned long)mark->inode, mark->is_dir,
 		initial_mask);
 
-	// Seed the connector mask with the union of every fsnotify bit any
-	// future listener might widen to. fsnotify_recalc_mask isn't exported,
-	// so a later `mark->fs_mark.mask |= ...` updates the field but not the
-	// connector's routing cache — events for the missing bits skip nexus
-	// entirely. Per-listener flag filtering still runs in the dispatch
-	// loop, so listeners only see events they asked for; the cost is one
-	// extra dispatch-loop iteration per uninteresting kernel event.
+	// Seed the connector mask with every fsnotify bit a listener might widen
+	// to. fsnotify_recalc_mask isn't exported, so a later mask update would
+	// not reach the connector's routing cache. Per-listener flag filtering
+	// still runs in the dispatch loop.
 	if (mark->is_dir)
 		mark->fs_mark.mask = initial_mask
 			| FS_CREATE | FS_DELETE
@@ -2508,10 +2471,8 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 
 	ret = fsnotify_add_inode_mark(&mark->fs_mark, inode, 0);
 	if (ret == -EEXIST) {
-		// Some other path attached a mark for our group to this inode
-		// between our find_mark and add (find_or_create_mutex serializes
-		// THIS function but apparently not every path). Discover the
-		// winner via the hash and return it.
+		// Another path attached a mark for our group between our find_mark
+		// and add. Find the winner via the hash and return it.
 		kfree(mark);
 		struct nexus_mark *winner;
 		spin_lock_irqsave(&marks_hash_lock, hflags);
@@ -2705,9 +2666,9 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 		}
 	}
 
-	/* Capture watched node's path (fallback for child paths) and mount
-	 * (paired with event dentries to pin child vrefs). Counted mount
-	 * pin is required for cross-move stability — released at mark free. */
+	/* Capture the watched node's path (fallback for child paths) and mount
+	 * (paired with event dentries to pin child vrefs). The counted mount
+	 * pin keeps them stable across moves, released at mark free. */
 	if (!mark->node_path || !mark->mnt) {
 		char *pbuf = kmalloc(PATH_MAX, GFP_KERNEL);
 		char *np = NULL;
@@ -2752,24 +2713,21 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 	list_add(&listener->list, &mark->listeners);
 	spin_unlock_irqrestore(&mark->lock, flags);
 
-	// Mask widening on an existing mark: the connector cache won't pick
-	// up new bits without fsnotify_recalc_mask, which isn't exported. For
-	// Tracker's workflow the first subscriber always seeds the full mask
-	// in find_or_create_mark, so secondary watches still see events for
-	// bits the first watch requested.
+	// Widening an existing mark's mask does not reach the connector cache
+	// without fsnotify_recalc_mask, which isn't exported. The first
+	// subscriber seeds the full mask in find_or_create_mark, so secondary
+	// watches still see every bit.
 	mark->fs_mark.mask |= flags_to_fsnotify_mask(req.flags);
 
 	/* Tag-along parent listener: for a non-dir file watched with
-	 * B_WATCH_NAME, also install a listener on the parent dir's mark
-	 * so we receive FS_MOVED_FROM/TO/FS_DELETE (with cookie + name +
-	 * dir) for this specific child. Without this, FS_MOVE_SELF on
-	 * the file's own mark is anemic (no name, no dir, cookie=0) and
-	 * we can't emit a complete B_ENTRY_MOVED to the {port, token}.
+	 * B_WATCH_NAME, also install a listener on the parent dir's mark to
+	 * get FS_MOVED_FROM/TO/FS_DELETE with cookie, name and dir. The
+	 * file's own FS_MOVE_SELF has none of them, so a complete
+	 * B_ENTRY_MOVED is impossible without it.
 	 *
-	 * Dedup: if the same {port, token} already has a non-tagalong
-	 * watch on the parent dir (e.g. Tracker watches Desktop AND
-	 * opens a file there), skip — the existing watch already
-	 * delivers B_ENTRY_MOVED. */
+	 * Skip if the same {port, token} already has a non-tagalong watch on
+	 * the parent dir (Tracker watching Desktop and a file there), which
+	 * already delivers B_ENTRY_MOVED. */
 	if (!mark->is_dir && (req.flags & B_WATCH_NAME)) {
 		struct dentry *fdent = file->f_path.dentry;
 		struct dentry *pdent = dget_parent(fdent);
@@ -2825,8 +2783,8 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 					    || l->token != req.token)
 						continue;
 					if (!l->is_tagalong) {
-						/* Explicit parent watch covers
-						 * us — dedup to it. */
+						/* Explicit parent watch covers us,
+						 * dedup to it. */
 						existing = l;
 						break;
 					}
@@ -2834,10 +2792,8 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 						== inode->i_sb->s_dev
 					    && l->tagalong_ino
 						== inode->i_ino) {
-						/* Already installed a tagalong
-						 * for the same child via the
-						 * same port — duplicate
-						 * watch_node call; reuse. */
+						/* Same child already has a tagalong via this
+						 * port (duplicate watch_node call): reuse. */
 						existing = l;
 						break;
 					}
@@ -2879,11 +2835,9 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 							inode, cname);
 					}
 
-					/* Suppress the degraded FS_MOVE_SELF
-					 * emit on the file's own mark for
-					 * this listener — the tagalong now
-					 * delivers a complete B_ENTRY_MOVED
-					 * via the parent. */
+					/* Suppress the degraded FS_MOVE_SELF emit on the
+					 * file's own mark for this listener, the tagalong
+					 * delivers a complete B_ENTRY_MOVED. */
 					spin_lock_irqsave(&mark->lock, flags);
 					listener->tagalong_armed = true;
 					spin_unlock_irqrestore(&mark->lock,
@@ -2898,23 +2852,19 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 					/* Balance find_or_create_mark's inc. */
 					fsnotify_put_mark(&pmark->fs_mark);
 				} else if (existing) {
-					/* Dedup hit: an explicit parent
-					 * watch already covers this listener.
-					 * Arm anyway — the parent watch's
-					 * MOVED_TO delivers full info, so we
-					 * still suppress the file mark's
-					 * degraded MOVE_SELF emit. */
+					/* Dedup hit: an explicit parent watch already
+					 * covers this listener. Arm anyway, its MOVED_TO
+					 * delivers full info, so the degraded MOVE_SELF emit
+					 * is still suppressed. */
 					spin_lock_irqsave(&mark->lock, flags);
 					listener->tagalong_armed = true;
 					spin_unlock_irqrestore(&mark->lock,
 						flags);
 					fsnotify_put_mark(&pmark->fs_mark);
 				} else {
-					/* Allocation failure: drop the mark
-					 * ref taken by find_or_create. The
-					 * file's MOVE_SELF emit stays
-					 * un-suppressed as a degraded
-					 * fallback. */
+					/* Allocation failure: drop the mark ref from
+					 * find_or_create. The file's MOVE_SELF emit stays
+					 * unsuppressed as a degraded fallback. */
 					fsnotify_put_mark(&pmark->fs_mark);
 				}
 			}
@@ -2997,10 +2947,9 @@ static int nexus_stop_watching(struct nexus_unwatch_fd __user *exchange)
 		break;
 	}
 
-	/* If this watch had a tag-along on a parent dir's mark, remove
-	 * the matching tagalong listener. We don't know which parent —
-	 * scan marks for any tagalong with matching child key + port +
-	 * token. (A single watch installs at most one tagalong.) */
+	/* If this watch had a tag-along on a parent dir's mark, remove it.
+	 * The parent is unknown, so scan marks for a tagalong with matching
+	 * child key, port and token. A watch installs at most one. */
 	if (found) {
 		struct fsnotify_mark *pfm;
 		list_for_each_entry(pfm, &nexus_fsn_group->marks_list, g_list) {
@@ -3224,15 +3173,11 @@ uint64_t nexus_node_monitor_dev(void)
 		? (uint64_t)nexus_nm_miscdev.this_device->devt : 0;
 }
 
-/* =====================================================================
- * xattr change notification
- *
- * Called synchronously from attribute.c after a successful user.beos.* write,
- * remove, or rename.  Foreign setxattr/removexattr (outside our ioctl API) is
- * intentionally not observed — that path is reserved for a future LSM hook.
- * The fsnotify FS_ATTRIB path emits only B_STAT_CHANGED so each attr op
- * produces exactly one B_ATTR_CHANGED.
- * ===================================================================== */
+/* xattr change notification. Called synchronously from attribute.c after a
+ * successful user.beos.* write, remove or rename. Foreign setxattr is not
+ * observed, that path is reserved for a future LSM hook. The fsnotify
+ * FS_ATTRIB path emits only B_STAT_CHANGED, so each attr op produces
+ * exactly one B_ATTR_CHANGED. */
 
 struct deferred_xattr {
 	struct work_struct work;
@@ -3356,11 +3301,10 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 	fsnotify_put_mark(fs_mark);
 }
 
-/* Team-exit cleanup: when a process dies, drop every listener it owned and
- * destroy any mark left empty. Without this, listeners owned by SIGKILL'd
- * receivers accumulate on marks forever and every subsequent fs event pays
- * the cost of dispatching to a dead port (B_BAD_PORT_ID). Treat owner<=0
- * (port already torn down) the same as a match so we sweep stragglers too. */
+/* Team-exit cleanup: drop every listener the dying process owned and destroy
+ * marks left empty, so SIGKILL'd receivers do not leave dead listeners that
+ * every fs event dispatches to (B_BAD_PORT_ID). owner<=0 (port already torn
+ * down) counts as a match. */
 static void node_monitor_team_exit(pid_t team)
 {
 	nm_dbg("team_exit team=%d\n", team);
@@ -3547,11 +3491,11 @@ static void __exit nexus_node_monitor_exit(void)
 	nexus_query_exit();
 	nexus_volume_exit();
 
-	// Deregister miscdev FIRST so no new ioctls land while we tear down.
+	// Deregister miscdev first so no new ioctls land while we tear down.
 	nm_info("teardown step=misc_deregister\n");
 	misc_deregister(&nexus_nm_miscdev);
 
-	// Stop new enqueues FIRST (the NULL check in send_queued_notifications
+	// Stop new enqueues first (the NULL check in send_queued_notifications
 	// guards on this pointer) so no callback races a freed workqueue.
 	wq = nm_dispatch_wq;
 	nm_dispatch_wq = NULL;
@@ -3580,7 +3524,7 @@ static void __exit nexus_node_monitor_exit(void)
 
 	spin_lock_irqsave(&move_lock, flags);
 	list_for_each_entry_safe(pm, tmp, &pending_moves, list) {
-		/* old_dir_vref_id is mark->vref_id — do not drop */
+		/* old_dir_vref_id is mark->vref_id, do not drop */
 		list_del(&pm->list);
 		nm_pending_move_free(pm);
 	}

@@ -330,14 +330,11 @@ nexus_vref_create(struct nexus_vref_create __user *uarg)
 		return -ENOENT;
 	}
 	ret = nexus_vref_add_slot(entry, &k.key);
-	/* Drop the creation ref returned by nexus_vref_create_from_file. On
-	 * success the new slot now owns the vref, so it is destroyed when its
-	 * last slot (and any kernel ref) is released instead of leaking at
-	 * kref==1 until the shutdown drain — the leak that kept every
-	 * VRefCache entry (and its held path/mount pin) alive for the whole
-	 * session. On
-	 * failure this destroys the just-created, slot-less vref. Unreachable
-	 * either way: VREF_ACQUIRE/OPEN require owning a slot. */
+	/* Drop the creation ref from nexus_vref_create_from_file. On success the
+	 * slot owns the vref and it dies with its last slot, instead of leaking
+	 * at kref==1 with its path/mount pin until shutdown. On failure this
+	 * destroys the slot-less vref. Unreachable either way, VREF_ACQUIRE and
+	 * OPEN require owning a slot. */
 	kref_put(&entry->ref_count, nexus_vref_destroy);
 	mutex_unlock(&fd_map_lock);
 	if (ret != B_OK)
@@ -717,7 +714,7 @@ drain_all_locked(bool log)
 void
 nexus_vref_exit(void)
 {
-	/* Not registered via the generic array — no unregister needed. */
+	/* Not registered via the generic array, no unregister needed. */
 
 	mutex_lock(&fd_map_lock);
 	drain_all_locked(false);
