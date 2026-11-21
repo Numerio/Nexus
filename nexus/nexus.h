@@ -10,6 +10,7 @@
 
 #define PORT_MAX_QUEUE 4096
 #define PORT_MAX_MESSAGE_SIZE (1024 *  256)
+#define NEXUS_PORT_MAX_FDS 8
 
 #ifdef __KERNEL__
 
@@ -58,6 +59,8 @@ typedef int64_t bigtime_t;
 #define NEXUS_PORT_WRITE_CAPS    _IOWR(NEXUS_MAGIC, 36, struct nexus_port_write_caps)
 #define NEXUS_PORT_READ_CAPS     _IOWR(NEXUS_MAGIC, 37, struct nexus_port_read_caps)
 #define NEXUS_PORT_TO_FD         _IOWR(NEXUS_MAGIC, 38, struct nexus_port_to_fd)
+#define NEXUS_PORT_WRITE_FDS     _IOWR(NEXUS_MAGIC, 39, struct nexus_port_write_fds)
+#define NEXUS_PORT_READ_FDS      _IOWR(NEXUS_MAGIC, 40, struct nexus_port_read_fds)
 #define NEXUS_PORT_FIND          _IOWR(NEXUS_MAGIC, 12, struct nexus_port_find_req)
 #define NEXUS_GET_NEXT_PORT_FOR_TEAM	_IOWR(NEXUS_MAGIC, 13, struct nexus_get_next_port)
 /* Port namespaces: NEXUS_NS_CREATE mints a keyed session namespace
@@ -195,6 +198,35 @@ struct nexus_port_write {
 	int32_t*		code;
 	const void*		buffer;
 	size_t			size;
+	uint32_t		flags;
+	int64_t			timeout;
+	/* out */
+	int32_t			ret;
+};
+
+/* Messages may carry real file descriptors: duplicated at write, installed
+ * (O_CLOEXEC) in the reader at read. On B_BUFFER_OVERFLOW the message stays
+ * queued and fd_count holds the number it carries. */
+struct nexus_port_write_fds {
+	int32_t			id;
+	int32_t*		code;
+	const void*		buffer;
+	size_t			size;
+	const int32_t*	fds;
+	size_t			fd_count;
+	uint32_t		flags;
+	int64_t			timeout;
+	/* out */
+	int32_t			ret;
+};
+
+struct nexus_port_read_fds {
+	int32_t			id;
+	int32_t*		code;
+	void*			buffer;
+	size_t			size;
+	int32_t*		fds;
+	size_t			fd_count;
 	uint32_t		flags;
 	int64_t			timeout;
 	/* out */

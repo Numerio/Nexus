@@ -7,6 +7,9 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/cred.h>
+#include <linux/fcntl.h>
+#include <linux/fdtable.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/idr.h>
 #include <linux/ktime.h>
@@ -601,8 +604,33 @@ static void nexus_buffer_free(struct nexus_buffer *buf)
 	for (i = 0; i < buf->cap_count; i++)
 		nexus_vref_kref_release(buf->caps[i].vref);
 	kfree(buf->caps);
+	if (buf->files != NULL) {
+		for (i = 0; i < buf->file_count; i++) {
+			if (buf->files[i] != NULL)
+				fput(buf->files[i]);
+		}
+		kfree(buf->files);
+	}
 	kfree(buf->buffer);
 	kfree(buf);
+}
+
+/* Free every queued message. A queued port fd would otherwise keep its own
+ * port alive through the queue. */
+static void nexus_port_drain(struct nexus_port *port)
+{
+	struct nexus_buffer *buf, *tmp;
+	LIST_HEAD(dead);
+
+	mutex_lock(&port->lock);
+	list_splice_init(&port->queue, &dead);
+	port->read_count = 0;
+	mutex_unlock(&port->lock);
+
+	list_for_each_entry_safe(buf, tmp, &dead, node) {
+		list_del(&buf->node);
+		nexus_buffer_free(buf);
+	}
 }
 
 /* Last reference gone: nobody can reach the port except through the id
@@ -654,6 +682,7 @@ void nexus_port_team_teardown(struct nexus_team *team)
 		mutex_unlock(&team->lock);
 
 		nexus_port_close(port);
+		nexus_port_drain(port);
 		nexus_port_put(port);
 	}
 }
@@ -903,8 +932,9 @@ fail:
 	return err;
 }
 
-long nexus_port_read(struct nexus_port* port, int32_t* code, void* buffer,
-	size_t* size, uint32_t flags, int64_t timeout)
+static long _nexus_port_read(struct nexus_port* port, int32_t* code,
+	void* buffer, size_t* size, int32_t __user* fds, size_t* fd_count,
+	uint32_t flags, int64_t timeout, bool want_fds)
 {
 	struct nexus_buffer* buf = NULL;
 	long err;
@@ -932,6 +962,14 @@ long nexus_port_read(struct nexus_port* port, int32_t* code, void* buffer,
 	if (buf == NULL) {
 		mutex_unlock(&port->lock);
 		return B_BAD_VALUE;
+	}
+
+	/* Too small a fd array: leave the message queued. */
+	if (want_fds && buf->file_count > 0
+			&& (size_t)buf->file_count > *fd_count) {
+		*fd_count = buf->file_count;
+		mutex_unlock(&port->lock);
+		return B_BUFFER_OVERFLOW;
 	}
 
 	if (buf->cap_count > 0)
@@ -967,13 +1005,48 @@ long nexus_port_read(struct nexus_port* port, int32_t* code, void* buffer,
 		}
 	}
 
+	if (want_fds) {
+		int newfds[NEXUS_PORT_MAX_FDS];
+		int i, n = buf->file_count;
+
+		/* Reserve first; nothing is installed unless all succeed. The
+		 * message is consumed either way and its files are put. */
+		for (i = 0; i < n; i++) {
+			newfds[i] = get_unused_fd_flags(O_CLOEXEC);
+			if (newfds[i] < 0) {
+				while (i-- > 0)
+					put_unused_fd(newfds[i]);
+				nexus_buffer_free(buf);
+				return B_NO_MEMORY;
+			}
+		}
+		if (n > 0 && copy_to_user(fds, newfds, n * sizeof(int))) {
+			for (i = 0; i < n; i++)
+				put_unused_fd(newfds[i]);
+			nexus_buffer_free(buf);
+			return B_BAD_VALUE;
+		}
+		for (i = 0; i < n; i++) {
+			fd_install(newfds[i], buf->files[i]);
+			buf->files[i] = NULL;
+		}
+		*fd_count = n;
+	}
+
 	nexus_buffer_free(buf);
 	return B_OK;
 }
 
+long nexus_port_read(struct nexus_port* port, int32_t* code, void* buffer,
+	size_t* size, uint32_t flags, int64_t timeout)
+{
+	return _nexus_port_read(port, code, buffer, size, NULL, NULL, flags,
+		timeout, false);
+}
+
 static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
-	const void* buffer, size_t size, uint32_t flags, int64_t timeout,
-	bool from_user)
+	const void* buffer, size_t size, const int32_t __user* fds,
+	size_t fd_count, uint32_t flags, int64_t timeout, bool from_user)
 {
 	struct nexus_buffer* buf;
 	long err;
@@ -982,6 +1055,8 @@ static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 			|| timeout < 0) {
 		return B_BAD_VALUE;
 	}
+	if (fd_count > NEXUS_PORT_MAX_FDS || (fd_count > 0 && fds == NULL))
+		return B_BAD_VALUE;
 
 	flags &= B_RELATIVE_TIMEOUT | B_ABSOLUTE_TIMEOUT;
 
@@ -1022,6 +1097,29 @@ static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 		buf->code = *msg_code;
 	}
 
+	if (fd_count > 0) {
+		int32_t kfds[NEXUS_PORT_MAX_FDS];
+		size_t i;
+
+		buf->files = kcalloc(fd_count, sizeof(*buf->files), GFP_KERNEL);
+		if (buf->files == NULL) {
+			err = B_NO_MEMORY;
+			goto fail;
+		}
+		buf->file_count = fd_count;
+		if (copy_from_user(kfds, fds, fd_count * sizeof(int32_t))) {
+			err = B_BAD_VALUE;
+			goto fail;
+		}
+		for (i = 0; i < fd_count; i++) {
+			buf->files[i] = fget(kfds[i]);
+			if (buf->files[i] == NULL) {
+				err = B_BAD_VALUE;
+				goto fail;
+			}
+		}
+	}
+
 	mutex_lock(&port->lock);
 	err = nexus_port_wait_writable(port, flags, timeout);
 	if (err == 0) {
@@ -1044,14 +1142,14 @@ fail:
 long nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 	const void* buffer, size_t size, uint32_t flags, int64_t timeout)
 {
-	return _nexus_port_write(port, msg_code, buffer, size, flags, timeout,
-		true);
+	return _nexus_port_write(port, msg_code, buffer, size, NULL, 0, flags,
+		timeout, true);
 }
 
 static long nexus_port_write_kernel(struct nexus_port* port, int32_t* msg_code,
 	const void* buffer, size_t size)
 {
-	return _nexus_port_write(port, msg_code, buffer, size,
+	return _nexus_port_write(port, msg_code, buffer, size, NULL, 0,
 		B_RELATIVE_TIMEOUT, 0, false);
 }
 
@@ -1503,6 +1601,7 @@ long nexus_port_io_delete(struct nexus_team *team, unsigned long arg)
 			port->deleted = true;
 			mutex_unlock(&port->lock);
 			nexus_port_close(port);
+			nexus_port_drain(port);
 
 			/* Leave the team tree, then drop the tree's reference
 			 * if this call is the one that took the port out. Team
@@ -1562,6 +1661,56 @@ long nexus_port_io_write(struct nexus_team *team, unsigned long arg)
 	}
 
 	if (copy_to_user((struct __user nexus_port_write*)arg, &data, sizeof(data)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long nexus_port_io_write_fds(struct nexus_team *team, unsigned long arg)
+{
+	struct nexus_port_write_fds data;
+	struct nexus_port *port;
+
+	if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
+		return -EFAULT;
+
+	port = nexus_port_lookup_in(team, data.id);
+	if (port == NULL)
+		data.ret = B_BAD_PORT_ID;
+	else {
+		data.ret = _nexus_port_write(port, data.code, data.buffer,
+			data.size, data.fds, data.fd_count, data.flags, data.timeout,
+			true);
+		nexus_port_put(port);
+	}
+
+	if (copy_to_user((void __user *)arg, &data, sizeof(data)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long nexus_port_io_read_fds(struct nexus_team *team, unsigned long arg)
+{
+	struct nexus_port_read_fds data;
+	struct nexus_port *port;
+
+	if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
+		return -EFAULT;
+
+	if (data.fd_count > NEXUS_PORT_MAX_FDS
+			|| (data.fd_count > 0 && data.fds == NULL)) {
+		data.ret = B_BAD_VALUE;
+	} else if ((port = nexus_port_lookup_in(team, data.id)) == NULL) {
+		data.ret = B_BAD_PORT_ID;
+	} else {
+		data.ret = _nexus_port_read(port, data.code, data.buffer,
+			&data.size, data.fds, &data.fd_count, data.flags,
+			data.timeout, true);
+		nexus_port_put(port);
+	}
+
+	if (copy_to_user((void __user *)arg, &data, sizeof(data)))
 		return -EFAULT;
 
 	return 0;
@@ -1780,6 +1929,10 @@ long nexus_port_dispatch(struct nexus_team *team, unsigned int cmd,
 		return nexus_port_io_read(team, arg);
 	case NEXUS_PORT_WRITE:
 		return nexus_port_io_write(team, arg);
+	case NEXUS_PORT_WRITE_FDS:
+		return nexus_port_io_write_fds(team, arg);
+	case NEXUS_PORT_READ_FDS:
+		return nexus_port_io_read_fds(team, arg);
 	case NEXUS_PORT_INFO:
 		return nexus_port_io_info(team, arg);
 	case NEXUS_PORT_MESSAGE_INFO:

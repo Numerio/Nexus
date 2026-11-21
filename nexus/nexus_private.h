@@ -184,6 +184,9 @@ struct nexus_buffer {
 
 	struct nexus_port_cap_kref*	caps;
 	int						cap_count;
+
+	struct file**			files;
+	int						file_count;
 };
 
 struct nexus_port {
