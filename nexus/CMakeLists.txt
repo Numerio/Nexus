@@ -94,7 +94,8 @@ if(BUILD_LOCAL_NEXUS)
     endif()
     add_custom_target(nexus
         COMMAND ${CMAKE_COMMAND} -E echo "Nexus...building locally (KDIR=${NEXUS_KDIR})"
-        COMMAND make KDIR=${NEXUS_KDIR}
+        # MO= is only honoured by kbuild from 7.x; on 6.12 outputs land in the source dir.
+        COMMAND make KERNEL_SRC=${NEXUS_KDIR} MO=${CMAKE_BINARY_DIR}/nexus-obj/
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     )
 else()

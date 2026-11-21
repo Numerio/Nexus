@@ -29,3 +29,10 @@ include /usr/share/dpkg/pkg-info.mk
 
 %:
 	dh $@ --with dkms
+
+# Ship the module sources only: the tree may hold build outputs and notes.
+override_dh_install:
+	dh_install
+	install -d debian/nexus-dkms/usr/src/nexus-1/nexus
+	cd nexus && install -m 644 Makefile *.c *.h LICENSE \
+		../debian/nexus-dkms/usr/src/nexus-1/nexus/
