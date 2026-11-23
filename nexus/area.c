@@ -109,7 +109,7 @@ static bool nexus_area_file_valid(struct file *file, int fd, uint32_t kind,
 
 	switch (kind) {
 	case NEXUS_AREA_DEFAULT:
-		return shmem_file(file)
+		return shmem_mapping(file->f_mapping)
 			&& (uint64_t)i_size_read(file_inode(file)) >= size;
 	case NEXUS_AREA_GBM:
 		buf = dma_buf_get(fd);
