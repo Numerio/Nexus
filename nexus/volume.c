@@ -90,7 +90,7 @@ long nexus_volume_ioctl_query_flags(unsigned long arg)
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
 
-	file = fget(req.target_fd);
+	file = fget_raw(req.target_fd);
 	if (!file)
 		return -EBADF;
 
