@@ -230,6 +230,9 @@ struct nexus_port {
 	pid_t					team_id;
 	/* May take the port back after lending it out. */
 	pid_t					creator;
+	/* Creator uid charged for this port; see nexus_port_charge(). */
+	uint32_t				charged_uid;
+	bool					charged;
 };
 
 struct nexus_area {

@@ -86,6 +86,92 @@ static void nexus_port_id_free(int id)
 	ida_free(&nexus_port_slot_ida, slot);
 }
 
+/* Per-uid port counts. Entries are refcounted by the ports charged to
+ * them and freed with the last one. The creator's uid is charged and
+ * stored in the port; a later owner change does not move the charge.
+ * uid 0 is exempt. Uncharge may run in atomic context. */
+struct nexus_uid_ports {
+	u32		uid;
+	u32		count;
+};
+
+static DEFINE_XARRAY(nexus_uid_ports_xa);
+
+static int nexus_port_charge(struct nexus_port *port, u32 uid)
+{
+	struct nexus_uid_ports *e, *fresh = NULL;
+	unsigned long flags;
+	int ret = 0;
+
+	if (uid == 0)
+		return 0;
+
+	for (;;) {
+		xa_lock_irqsave(&nexus_uid_ports_xa, flags);
+		e = xa_load(&nexus_uid_ports_xa, uid);
+		if (e == NULL && fresh != NULL) {
+			void *old = __xa_store(&nexus_uid_ports_xa, uid,
+				fresh, GFP_ATOMIC);
+
+			if (xa_is_err(old)) {
+				ret = xa_err(old);
+			} else {
+				e = fresh;
+				e->uid = uid;
+				fresh = NULL;
+			}
+		}
+		if (e != NULL && ret == 0) {
+			if (e->count >= NEXUS_MAX_PORTS_PER_USER) {
+				ret = -ENFILE;
+			} else {
+				e->count++;
+				port->charged_uid = uid;
+				port->charged = true;
+			}
+		}
+		xa_unlock_irqrestore(&nexus_uid_ports_xa, flags);
+
+		if (e != NULL || ret != 0)
+			break;
+		fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+		if (fresh == NULL)
+			return -ENOMEM;
+	}
+	kfree(fresh);
+	return ret;
+}
+
+/* Safe to call once per charge: the flag is cleared on the way out. */
+static void nexus_port_uncharge(struct nexus_port *port)
+{
+	struct nexus_uid_ports *e, *dead = NULL;
+	unsigned long flags;
+
+	if (!port->charged)
+		return;
+	port->charged = false;
+
+	xa_lock_irqsave(&nexus_uid_ports_xa, flags);
+	e = xa_load(&nexus_uid_ports_xa, port->charged_uid);
+	if (e != NULL && --e->count == 0) {
+		__xa_erase(&nexus_uid_ports_xa, port->charged_uid);
+		dead = e;
+	}
+	xa_unlock_irqrestore(&nexus_uid_ports_xa, flags);
+	kfree(dead);
+}
+
+static void nexus_port_uncharge_exit(void)
+{
+	struct nexus_uid_ports *e;
+	unsigned long idx;
+
+	xa_for_each(&nexus_uid_ports_xa, idx, e)
+		kfree(e);
+	xa_destroy(&nexus_uid_ports_xa);
+}
+
 static int nexus_port_publish(struct nexus_port *port)
 {
 	unsigned long flags;
@@ -567,9 +653,17 @@ long nexus_port_create(struct nexus_team* team, unsigned long arg)
 	}
 	port->id = id;
 
+	if (nexus_port_charge(port, team->uid) < 0) {
+		nexus_port_id_free(id);
+		kfree(port);
+		in_data.ret = B_NO_MORE_PORTS;
+		goto out_copy;
+	}
+
 	mutex_lock(&team->lock);
 	if (team->nports >= NEXUS_MAX_PORTS_PER_TEAM) {
 		mutex_unlock(&team->lock);
+		nexus_port_uncharge(port);
 		nexus_port_id_free(id);
 		kfree(port);
 		in_data.ret = B_NO_MORE_PORTS;
@@ -582,6 +676,7 @@ long nexus_port_create(struct nexus_team* team, unsigned long arg)
 
 	if (nexus_port_publish(port) < 0) {
 		nexus_port_unlink_owner(port);
+		nexus_port_uncharge(port);
 		nexus_port_id_free(id);
 		kfree(port);
 		in_data.ret = B_NO_MORE_PORTS;
@@ -667,6 +762,7 @@ void nexus_port_destroy(struct kref* ref)
 		spin_lock_irqsave(&nexus_port_idr_lock, flags);
 		idr_remove(&nexus_port_idr, port->id);
 		spin_unlock_irqrestore(&nexus_port_idr_lock, flags);
+		nexus_port_uncharge(port);
 		nexus_port_id_free(port->id);
 	}
 
@@ -1637,6 +1733,7 @@ long nexus_port_io_delete(struct nexus_team *team, unsigned long arg)
 		if (dead_id == 0) {
 			data.ret = B_BAD_PORT_ID;
 		} else {
+			nexus_port_uncharge(port);
 			nexus_port_id_free(dead_id);
 
 			mutex_lock(&port->lock);
@@ -2107,6 +2204,7 @@ int nexus_port_proc_init(void)
 
 void nexus_port_proc_exit(void)
 {
+	nexus_port_uncharge_exit();
 	kvfree(nexus_port_slot_gen);
 	nexus_port_slot_gen = NULL;
 	if (nexus_proc_ports != NULL) {
