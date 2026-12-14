@@ -11,6 +11,9 @@
 #define PORT_MAX_QUEUE 4096
 #define PORT_MAX_MESSAGE_SIZE (1024 *  256)
 #define PORT_MAX_MESSAGE_CAPS 4096
+/* Per-port budgets for queued messages; each covers one maximal message. */
+#define PORT_MAX_QUEUED_BYTES (8 * 1024 * 1024)
+#define PORT_MAX_QUEUED_CAPS 16384
 #define NEXUS_PORT_MAX_FDS 8
 
 #ifdef __KERNEL__

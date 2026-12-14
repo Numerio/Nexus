@@ -624,8 +624,12 @@ static void nexus_port_drain(struct nexus_port *port)
 
 	mutex_lock(&port->lock);
 	list_splice_init(&port->queue, &dead);
+	port->write_count += port->read_count;
 	port->read_count = 0;
+	port->queued_bytes = 0;
+	port->queued_caps = 0;
 	mutex_unlock(&port->lock);
+	wake_up_interruptible_all(&port->buffer_write);
 
 	list_for_each_entry_safe(buf, tmp, &dead, node) {
 		list_del(&buf->node);
@@ -854,11 +858,20 @@ static long nexus_port_wait_readable(struct nexus_port *port, uint32_t flags,
 	return 0;
 }
 
+/* A slot is free and the message fits the port's byte and cap budgets. */
+static bool nexus_port_has_room(struct nexus_port *port, size_t bytes,
+	size_t caps)
+{
+	return READ_ONCE(port->write_count) > 0
+		&& READ_ONCE(port->queued_bytes) + bytes <= PORT_MAX_QUEUED_BYTES
+		&& READ_ONCE(port->queued_caps) + caps <= PORT_MAX_QUEUED_CAPS;
+}
+
 /* Reserve a queue slot for a writer, waiting for room. Called and
  * returns with port->lock held. 0 means the reservation is held; on error
  * it has been given back. */
 static long nexus_port_wait_writable(struct nexus_port *port, uint32_t flags,
-	int64_t timeout)
+	int64_t timeout, size_t bytes, size_t caps)
 {
 	struct nexus_port_deadline dl;
 	long err;
@@ -870,14 +883,16 @@ static long nexus_port_wait_writable(struct nexus_port *port, uint32_t flags,
 
 	// A slot is taken only when free, so every freed slot can wake a
 	// blocked writer however many are waiting.
-	if (port->write_count > 0) {
+	if (nexus_port_has_room(port, bytes, caps)) {
 		port->write_count--;
+		port->queued_bytes += bytes;
+		port->queued_caps += caps;
 		return 0;
 	}
 
 	nexus_port_deadline_init(&dl, flags, timeout);
 
-	while (port->write_count <= 0) {
+	while (!nexus_port_has_room(port, bytes, caps)) {
 		if (!(flags & B_ABSOLUTE_TIMEOUT)
 				&& (flags & B_RELATIVE_TIMEOUT) && timeout <= 0) {
 			err = B_WOULD_BLOCK;
@@ -896,12 +911,12 @@ static long nexus_port_wait_writable(struct nexus_port *port, uint32_t flags,
 		mutex_unlock(&port->lock);
 		if (dl.timed)
 			ret = wait_event_interruptible_hrtimeout(port->buffer_write,
-				READ_ONCE(port->write_count) > 0
+				nexus_port_has_room(port, bytes, caps)
 					|| !READ_ONCE(port->is_open),
 				ns_to_ktime(left));
 		else
 			ret = wait_event_interruptible_exclusive(port->buffer_write,
-				READ_ONCE(port->write_count) > 0
+				nexus_port_has_room(port, bytes, caps)
 					|| !READ_ONCE(port->is_open));
 		mutex_lock(&port->lock);
 
@@ -914,7 +929,7 @@ static long nexus_port_wait_writable(struct nexus_port *port, uint32_t flags,
 			err = B_BAD_PORT_ID;
 			goto fail;
 		}
-		if (port->write_count > 0)
+		if (nexus_port_has_room(port, bytes, caps))
 			break;
 		if (ret == -ETIME) {
 			err = B_TIMED_OUT;
@@ -923,12 +938,15 @@ static long nexus_port_wait_writable(struct nexus_port *port, uint32_t flags,
 	}
 
 	port->write_count--;
+	port->queued_bytes += bytes;
+	port->queued_caps += caps;
 	return 0;
 
 fail:
-	/* An exclusive wakeup we did not consume goes to the next writer. */
+	/* A wakeup we did not consume goes to the other writers: what fits
+	 * depends on the message, so all of them recheck. */
 	if (port->write_count > 0)
-		wake_up_interruptible(&port->buffer_write);
+		wake_up_interruptible_all(&port->buffer_write);
 	return err;
 }
 
@@ -981,10 +999,12 @@ static long _nexus_port_read(struct nexus_port* port, int32_t* code,
 	list_del(&buf->node);
 	port->read_count--;
 	port->write_count++;
+	port->queued_bytes -= buf->size;
+	port->queued_caps -= buf->cap_count;
 	port->total_count++;
 	mutex_unlock(&port->lock);
 
-	wake_up_interruptible(&port->buffer_write);
+	wake_up_interruptible_all(&port->buffer_write);
 
 	{
 		size_t copySize = min(*size, buf->size);
@@ -1122,7 +1142,7 @@ static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 	}
 
 	mutex_lock(&port->lock);
-	err = nexus_port_wait_writable(port, flags, timeout);
+	err = nexus_port_wait_writable(port, flags, timeout, size, 0);
 	if (err == 0) {
 		list_add_tail(&buf->node, &port->queue);
 		port->read_count++;
@@ -1297,7 +1317,8 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 	}
 
 	mutex_lock(&port->lock);
-	ret = nexus_port_wait_writable(port, flags, timeout);
+	ret = nexus_port_wait_writable(port, flags, timeout, size,
+		cap_count);
 	if (ret == 0) {
 		list_add_tail(&buf->node, &port->queue);
 		port->read_count++;
@@ -1456,10 +1477,12 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 	list_del(&buf->node);
 	port->read_count--;
 	port->write_count++;
+	port->queued_bytes -= buf->size;
+	port->queued_caps -= buf->cap_count;
 	port->total_count++;
 	mutex_unlock(&port->lock);
 
-	wake_up_interruptible(&port->buffer_write);
+	wake_up_interruptible_all(&port->buffer_write);
 	nexus_buffer_free(buf);
 	kvfree(caps_out);
 	return B_OK;

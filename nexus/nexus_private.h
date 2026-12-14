@@ -213,6 +213,9 @@ struct nexus_port {
 	wait_queue_head_t		buffer_write;
 	int32_t					write_count;
 	int32_t					read_count;
+	/* Bytes and caps of the queued and reserved messages. */
+	uint32_t				queued_bytes;
+	uint32_t				queued_caps;
 	int32_t					total_count;
 
 	/* Guards queue, counts, is_open, deleted and team membership.
