@@ -1440,6 +1440,45 @@ static void nm_handle_rename(struct fsnotify_group *group,
 	}
 }
 
+/* Does @m hold a plain listener for (port, token) with all @need flags?
+ * Dedup for B_WATCH_CHILDREN fan-out: one message per listener. */
+static bool nm_mark_has_listener(struct nexus_mark *m, port_id port,
+	uint32_t token, uint32_t need)
+{
+	struct nexus_listener *l;
+	unsigned long flags;
+	bool found = false;
+
+	if (!m)
+		return false;
+	spin_lock_irqsave(&m->lock, flags);
+	list_for_each_entry(l, &m->listeners, list) {
+		if (!l->is_tagalong && l->port == port && l->token == token
+		    && (l->flags & need) == need) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&m->lock, flags);
+	return found;
+}
+
+static void nm_queue_child_stat(const struct listener_snapshot *s,
+	dev_t device, int32_t vref, uint32_t fields, struct dentry *parent)
+{
+	char buf[KMSG_BUFFER_SIZE];
+	struct kmsg_builder msg;
+
+	kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
+	kmsg_add_int32(&msg, "opcode", B_STAT_CHANGED);
+	kmsg_add_uint64(&msg, "device", (uint64_t)device);
+	kmsg_add_noderef(&msg, "virtual:node",
+		(int64_t)nexus_volume_sentinel_dev(), (int64_t)vref);
+	kmsg_add_int32(&msg, "fields", (int32_t)fields);
+	queue_notification_checked(&msg, s->port, s->token, s->cred,
+		s->idmap, NM_CHK_DIR_READ, parent, NULL);
+}
+
 static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	const void *data, int data_type, struct inode *dir,
 	const struct qstr *file_name, uint32_t cookie,
@@ -1544,6 +1583,21 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 		spin_unlock_irqrestore(&move_lock, mflags);
 	}
 
+	/* The child's own mark, for B_WATCH_CHILDREN dedup and for the stat
+	 * diff it computes; it is iterated before the parent mark. */
+	struct nexus_mark *own_mark = NULL;
+	bool own_have = false, own_send = false, own_cw = false;
+	uint32_t own_fields = 0;
+
+	for (type = 0; type < FSNOTIFY_ITER_TYPE_COUNT; type++) {
+		fs_mark = iter_info->marks[type];
+		if (fs_mark && fs_mark->group == group) {
+			mark = get_nexus_mark(fs_mark);
+			if (mark->inode == ino && mark->device == device)
+				own_mark = mark;
+		}
+	}
+
 	for (type = 0; type < FSNOTIFY_ITER_TYPE_COUNT; type++) {
 		int32_t node_vref_id = -1;
 		int32_t dir_vref_id  = -1;
@@ -1568,6 +1622,13 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 		bool mark_is_dir = dir && mark->inode == dir->i_ino &&
 			mark->device == device;
+
+		/* Stat-class event on a child, seen through its directory. */
+		bool child_ev = mark_is_dir && name[0]
+			&& !(mark->inode == ino && mark->device == device)
+			&& (mask & (FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE));
+		int32_t child_vref = -1;
+		bool child_vref_tried = false;
 
 		if (mark_is_dir)
 			parent_in_iter = true;
@@ -1611,9 +1672,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			mark->rename_ino = 0;
 			rename_served = true;
 		}
-		if (mask & FS_MODIFY)
+		if ((mask & FS_MODIFY) && !child_ev)
 			mark->write_dirty = true;
-		if ((mask & FS_CLOSE_WRITE) && mark->write_dirty) {
+		if ((mask & FS_CLOSE_WRITE) && !child_ev && mark->write_dirty) {
 			mark->write_dirty = false;
 			close_write_emit = true;
 		}
@@ -1671,6 +1732,12 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				mark->snap.valid = true;
 				spin_unlock_irqrestore(&mark->lock, flags);
 			}
+		}
+		if (mark == own_mark) {
+			own_have = (mask & FS_ATTRIB) != 0;
+			own_send = stat_send;
+			own_fields = stat_fields;
+			own_cw = close_write_emit;
 		}
 
 		/* A rename over a watched file reports the replaced node
@@ -1976,7 +2043,47 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			 * opt in (Tracker) get a flood and a feedback loop when the
 			 * writer also listens on the node. FS_CLOSE_WRITE below is the
 			 * "writer done" delivery. */
-			if ((mask & FS_MODIFY) && (lflags & B_WATCH_STAT)
+			/* B_WATCH_CHILDREN: a child's stat change, same fields
+			 * and interim rules as its own watch; skipped when this
+			 * (port, token) also watches the child itself. */
+			if (child_ev && !snap[i].is_tagalong
+			    && (lflags & B_WATCH_CHILDREN)
+			    && (lflags & B_WATCH_STAT)) {
+				uint32_t cf = 0, need = B_WATCH_STAT;
+
+				if (mask & FS_MODIFY) {
+					if (lflags & B_WATCH_INTERIM_STAT) {
+						cf = B_STAT_SIZE
+							| B_STAT_MODIFICATION_TIME
+							| B_STAT_INTERIM_UPDATE;
+						need |= B_WATCH_INTERIM_STAT;
+					}
+				} else if (mask & FS_ATTRIB) {
+					if (own_have ? own_send
+					    : inode->i_nlink != 0)
+						cf = own_have ? own_fields
+							: stat_fields;
+				} else if (mask & FS_CLOSE_WRITE) {
+					if (!own_mark || own_cw)
+						cf = B_STAT_SIZE
+							| B_STAT_MODIFICATION_TIME;
+				}
+				if (cf && !nm_mark_has_listener(own_mark, port,
+						token, need)) {
+					if (!child_vref_tried) {
+						child_vref = nm_node_vref_for_event(
+							mark, ev_dentry, ev_mnt,
+							inode, name);
+						child_vref_tried = true;
+					}
+					if (child_vref >= 0)
+						nm_queue_child_stat(&snap[i],
+							device, child_vref, cf,
+							parent_dentry);
+				}
+			}
+
+			if (!child_ev && (mask & FS_MODIFY) && (lflags & B_WATCH_STAT)
 			    && (lflags & B_WATCH_INTERIM_STAT)) {
 				char buf[KMSG_BUFFER_SIZE];
 				struct kmsg_builder msg;
@@ -2002,7 +2109,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			 * redundant next to B_ATTR_CHANGED. It does not loop because
 			 * handlers re-stat without raising an event. */
 			/* Unlink's nlink drop is not a stat change. */
-			if ((mask & FS_ATTRIB) && (lflags & B_WATCH_STAT)
+			if (!child_ev && (mask & FS_ATTRIB) && (lflags & B_WATCH_STAT)
 			    && stat_send) {
 				char buf[KMSG_BUFFER_SIZE];
 				struct kmsg_builder msg;
@@ -2029,7 +2136,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			// FS_CLOSE_WRITE -> B_STAT_CHANGED. Linux fires it once when a
 			// writer closes, matching the final size+mtime update. FS_MODIFY
 			// covers per-write churn.
-			if ((mask & FS_CLOSE_WRITE) && close_write_emit
+			if (!child_ev && (mask & FS_CLOSE_WRITE) && close_write_emit
 			    && (lflags & B_WATCH_STAT)) {
 				char buf[KMSG_BUFFER_SIZE];
 				struct kmsg_builder msg;
@@ -2329,9 +2436,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						parent_dentry, NULL);
 				}
 
-			/* B_WATCH_CHILDREN reports child create/delete/move only, never
-			 * per-write stat updates from grandchildren. Listeners that
-			 * want a child's stat install a per-file watch. */
+			/* Parent-walk covers create/delete/move only. Child stat
+			 * changes come from the directory mark's own dispatch
+			 * (child_ev); only direct children, never grandchildren. */
 		}
 
 			if (pdel_child_taken && pdel_child_vref_id >= 0)
@@ -2519,7 +2626,8 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 			| FS_CREATE | FS_DELETE
 			| FS_MOVED_FROM | FS_MOVED_TO | FS_RENAME
 			| FS_MOVE_SELF | FS_DELETE_SELF
-			| FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE;
+			| FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE
+			| FS_EVENT_ON_CHILD;
 	else
 		mark->fs_mark.mask = initial_mask
 			| FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE
@@ -2577,6 +2685,8 @@ static uint32_t flags_to_fsnotify_mask(uint32_t flags)
 		mask |= FS_ATTRIB;
 	if (flags & (B_WATCH_DIRECTORY | B_WATCH_CHILDREN))
 		mask |= FS_CREATE | FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO;
+	if (flags & B_WATCH_CHILDREN)
+		mask |= FS_EVENT_ON_CHILD;
 
 	nm_dbg("flags_to_fsnotify_mask: B_WATCH=0x%x -> fsnotify=0x%x\n",
 		flags, mask);
@@ -3251,6 +3361,97 @@ static void deferred_xattr_work_fn(struct work_struct *w)
 	kfree(dx);
 }
 
+/* B_WATCH_CHILDREN listeners on the parent dir also get the attr change.
+ * Hardlinks: the dentry the change came through is unknown here, so the
+ * first alias's parent is used. */
+static void nm_xattr_notify_parent(struct inode *inode, const char *attr,
+	int cause, struct nexus_mark *own)
+{
+	struct dentry *alias, *parent;
+	struct inode *pi;
+	struct nexus_mark *pm = NULL, *found;
+	struct listener_snapshot *snap = NULL;
+	struct nexus_listener *l;
+	char name[NAME_MAX + 1];
+	unsigned long flags;
+	int count = 0, i = 0, n;
+	int32_t cvref;
+	int64_t sentinel = (int64_t)nexus_volume_sentinel_dev();
+	const uint32_t need = B_WATCH_CHILDREN | B_WATCH_ATTR;
+
+	alias = d_find_any_alias(inode);
+	if (!alias)
+		return;
+	parent = dget_parent(alias);
+	pi = d_inode(parent);
+	if (parent == alias || !pi) {
+		dput(parent);
+		dput(alias);
+		return;
+	}
+	spin_lock(&alias->d_lock);
+	strscpy(name, alias->d_name.name, sizeof(name));
+	spin_unlock(&alias->d_lock);
+
+	spin_lock_irqsave(&marks_hash_lock, flags);
+	hlist_for_each_entry(found, &marks_hash[hash_dev_ino(pi->i_sb->s_dev,
+			pi->i_ino)], hash_node) {
+		if (found->device == pi->i_sb->s_dev && found->inode == pi->i_ino
+		    && refcount_inc_not_zero(&found->fs_mark.refcnt)) {
+			pm = found;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&marks_hash_lock, flags);
+	if (!pm)
+		goto out;
+
+	spin_lock_irqsave(&pm->lock, flags);
+	list_for_each_entry(l, &pm->listeners, list)
+		if (!l->is_tagalong && (l->flags & need) == need)
+			count++;
+	if (count > 0)
+		snap = kmalloc_array(count, sizeof(*snap), GFP_ATOMIC);
+	if (snap) {
+		list_for_each_entry(l, &pm->listeners, list)
+			if (!l->is_tagalong && (l->flags & need) == need)
+				listener_snap_copy(&snap[i++], l);
+	}
+	n = snap ? i : 0;
+	spin_unlock_irqrestore(&pm->lock, flags);
+
+	if (n > 0) {
+		cvref = nm_mark_get_or_mint_child_vref(pm, alias, NULL, inode,
+			name);
+		for (i = 0; cvref >= 0 && i < n; i++) {
+			char buf[KMSG_BUFFER_SIZE];
+			struct kmsg_builder msg;
+
+			if (nm_mark_has_listener(own, snap[i].port,
+					snap[i].token, B_WATCH_ATTR))
+				continue;
+			kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
+			kmsg_add_int32(&msg, "opcode", B_ATTR_CHANGED);
+			kmsg_add_uint64(&msg, "device",
+				(uint64_t)pm->device);
+			kmsg_add_noderef(&msg, "virtual:node", sentinel,
+				(int64_t)cvref);
+			if (attr && attr[0])
+				kmsg_add_string(&msg, "attr", attr);
+			kmsg_add_int32(&msg, "cause", cause);
+			queue_notification_checked(&msg, snap[i].port,
+				snap[i].token, snap[i].cred, snap[i].idmap,
+				NM_CHK_DIR_READ, parent, NULL);
+		}
+		send_queued_notifications();
+	}
+	listener_snaps_free(snap, n);
+	fsnotify_put_mark(&pm->fs_mark);
+out:
+	dput(parent);
+	dput(alias);
+}
+
 void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 {
 	struct fsnotify_mark *fs_mark;
@@ -3311,8 +3512,10 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 		}
 	}
 	spin_unlock_irqrestore(&marks_hash_lock, hflags);
-	if (!mark)
+	if (!mark) {
+		nm_xattr_notify_parent(inode, stripped_name, cause, NULL);
 		return;
+	}
 	fs_mark = &mark->fs_mark;
 
 	struct listener_snapshot *snap = NULL;
@@ -3354,6 +3557,7 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 	}
 	listener_snaps_free(snap, snap_count);
 
+	nm_xattr_notify_parent(inode, stripped_name, cause, mark);
 	fsnotify_put_mark(fs_mark);
 }
 
