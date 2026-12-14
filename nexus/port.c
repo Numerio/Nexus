@@ -27,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 #include <linux/wait.h>
 
 #include "errors.h"
@@ -40,14 +41,17 @@
 static DEFINE_IDR(nexus_port_idr);
 static DEFINE_SPINLOCK(nexus_port_idr_lock);
 
-#define NEXUS_PORT_SLOT_BITS	12
+/* id = (gen << SLOT_BITS) | slot; gen has 31 - SLOT_BITS bits, so bit 31
+ * is never set and the id stays a positive int32. */
+#define NEXUS_PORT_SLOT_BITS	16
 #define NEXUS_PORT_MAX_SLOTS	(1 << NEXUS_PORT_SLOT_BITS)
-#define NEXUS_PORT_GEN_BITS	19
+#define NEXUS_PORT_GEN_BITS	(31 - NEXUS_PORT_SLOT_BITS)
 #define NEXUS_PORT_GEN_MASK	((1u << NEXUS_PORT_GEN_BITS) - 1)
 
 static DEFINE_IDA(nexus_port_slot_ida);
-/* A slot's generation is only touched by the holder of the slot. */
-static uint32_t nexus_port_slot_gen[NEXUS_PORT_MAX_SLOTS];
+/* A slot's generation is only touched by the holder of the slot. Sized
+ * at init (256 KiB), freed on exit. */
+static uint32_t *nexus_port_slot_gen;
 
 static struct proc_dir_entry *nexus_proc_root;
 static struct proc_dir_entry *nexus_proc_ports;
@@ -76,6 +80,9 @@ static void nexus_port_id_free(int id)
 
 	nexus_port_slot_gen[slot] = (nexus_port_slot_gen[slot] + 1)
 		& NEXUS_PORT_GEN_MASK;
+	/* Slot 0 must not wrap to id 0. */
+	if (slot == 0 && nexus_port_slot_gen[0] == 0)
+		nexus_port_slot_gen[0] = 1;
 	ida_free(&nexus_port_slot_ida, slot);
 }
 
@@ -2077,6 +2084,11 @@ static const struct proc_ops nexus_ports_proc_ops = {
 
 int nexus_port_proc_init(void)
 {
+	nexus_port_slot_gen = kvcalloc(NEXUS_PORT_MAX_SLOTS,
+		sizeof(*nexus_port_slot_gen), GFP_KERNEL);
+	if (nexus_port_slot_gen == NULL)
+		return -ENOMEM;
+
 	nexus_proc_root = proc_mkdir("nexus", NULL);
 	if (nexus_proc_root == NULL)
 		return -ENOMEM;
@@ -2086,6 +2098,8 @@ int nexus_port_proc_init(void)
 	if (nexus_proc_ports == NULL) {
 		proc_remove(nexus_proc_root);
 		nexus_proc_root = NULL;
+		kvfree(nexus_port_slot_gen);
+		nexus_port_slot_gen = NULL;
 		return -ENOMEM;
 	}
 	return 0;
@@ -2093,6 +2107,8 @@ int nexus_port_proc_init(void)
 
 void nexus_port_proc_exit(void)
 {
+	kvfree(nexus_port_slot_gen);
+	nexus_port_slot_gen = NULL;
 	if (nexus_proc_ports != NULL) {
 		proc_remove(nexus_proc_ports);
 		nexus_proc_ports = NULL;
