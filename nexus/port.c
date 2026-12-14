@@ -519,7 +519,7 @@ long nexus_port_create(struct nexus_team* team, unsigned long arg)
 		goto out_copy;
 	}
 
-	port = kzalloc(sizeof(struct nexus_port), GFP_KERNEL);
+	port = kzalloc(sizeof(struct nexus_port), GFP_KERNEL_ACCOUNT);
 	if (!port) {
 		in_data.ret = B_NO_MEMORY;
 		goto out_copy;
@@ -603,7 +603,7 @@ static void nexus_buffer_free(struct nexus_buffer *buf)
 		return;
 	for (i = 0; i < buf->cap_count; i++)
 		nexus_vref_kref_release(buf->caps[i].vref);
-	kfree(buf->caps);
+	kvfree(buf->caps);
 	if (buf->files != NULL) {
 		for (i = 0; i < buf->file_count; i++) {
 			if (buf->files[i] != NULL)
@@ -611,7 +611,7 @@ static void nexus_buffer_free(struct nexus_buffer *buf)
 		}
 		kfree(buf->files);
 	}
-	kfree(buf->buffer);
+	kvfree(buf->buffer);
 	kfree(buf);
 }
 
@@ -1060,7 +1060,7 @@ static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 
 	flags &= B_RELATIVE_TIMEOUT | B_ABSOLUTE_TIMEOUT;
 
-	buf = kzalloc(sizeof(struct nexus_buffer), GFP_KERNEL);
+	buf = kzalloc(sizeof(struct nexus_buffer), GFP_KERNEL_ACCOUNT);
 	if (buf == NULL)
 		return B_NO_MEMORY;
 
@@ -1071,7 +1071,7 @@ static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 	}
 
 	if (buffer != NULL) {
-		buf->buffer = kmalloc(size, GFP_KERNEL);
+		buf->buffer = kvmalloc(size, GFP_KERNEL_ACCOUNT);
 		if (buf->buffer == NULL) {
 			kfree(buf);
 			return B_NO_MEMORY;
@@ -1101,7 +1101,8 @@ static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 		int32_t kfds[NEXUS_PORT_MAX_FDS];
 		size_t i;
 
-		buf->files = kcalloc(fd_count, sizeof(*buf->files), GFP_KERNEL);
+		buf->files = kcalloc(fd_count, sizeof(*buf->files),
+			GFP_KERNEL_ACCOUNT);
 		if (buf->files == NULL) {
 			err = B_NO_MEMORY;
 			goto fail;
@@ -1217,7 +1218,7 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 
 	flags &= B_RELATIVE_TIMEOUT | B_ABSOLUTE_TIMEOUT;
 
-	buf = kzalloc(sizeof(struct nexus_buffer), GFP_KERNEL);
+	buf = kzalloc(sizeof(struct nexus_buffer), GFP_KERNEL_ACCOUNT);
 	if (buf == NULL)
 		return B_NO_MEMORY;
 
@@ -1229,7 +1230,7 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 	}
 
 	if (buffer != NULL && size > 0) {
-		buf->buffer = kzalloc(size, GFP_KERNEL);
+		buf->buffer = kvzalloc(size, GFP_KERNEL_ACCOUNT);
 		if (buf->buffer == NULL) {
 			ret = B_NO_MEMORY;
 			goto err_buf;
@@ -1255,14 +1256,15 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 	}
 
 	if (cap_count > 0) {
-		caps_arr = kzalloc(cap_count * sizeof(*caps_arr), GFP_KERNEL);
+		caps_arr = kvcalloc(cap_count, sizeof(*caps_arr),
+			GFP_KERNEL_ACCOUNT);
 		if (caps_arr == NULL) {
 			ret = B_NO_MEMORY;
 			goto err_caps;
 		}
 		if (from_user) {
-			caps_tmp = kmalloc_array(cap_count, sizeof(*caps_tmp),
-				GFP_KERNEL);
+			caps_tmp = kvmalloc_array(cap_count, sizeof(*caps_tmp),
+				GFP_KERNEL_ACCOUNT);
 			if (caps_tmp == NULL) {
 				ret = B_NO_MEMORY;
 				goto err_caps;
@@ -1289,7 +1291,7 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 			caps_arr[i].buffer_offset = caps_tmp[i].buffer_offset;
 		}
 		if (from_user)
-			kfree(caps_tmp);
+			kvfree(caps_tmp);
 		buf->caps = caps_arr;
 		buf->cap_count = cap_count;
 	}
@@ -1315,10 +1317,10 @@ err_caps_acquired:
 		nexus_vref_kref_release(caps_arr[i].vref);
 err_caps:
 	if (from_user)
-		kfree(caps_tmp);
-	kfree(caps_arr);
+		kvfree(caps_tmp);
+	kvfree(caps_arr);
 err_buf:
-	kfree(buf->buffer);
+	kvfree(buf->buffer);
 	kfree(buf);
 	return ret;
 }
@@ -1375,7 +1377,8 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 			|| *size_inout > PORT_MAX_MESSAGE_SIZE || timeout < 0) {
 		return B_BAD_VALUE;
 	}
-	if (*caps_count_inout > 0 && user_caps == NULL)
+	if (*caps_count_inout > PORT_MAX_MESSAGE_CAPS
+			|| (*caps_count_inout > 0 && user_caps == NULL))
 		return B_BAD_VALUE;
 
 	flags &= B_RELATIVE_TIMEOUT | B_ABSOLUTE_TIMEOUT;
@@ -1405,7 +1408,8 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 	}
 
 	if (buf->cap_count > 0) {
-		caps_out = kzalloc(buf->cap_count * sizeof(*caps_out), GFP_KERNEL);
+		caps_out = kvcalloc(buf->cap_count, sizeof(*caps_out),
+			GFP_KERNEL_ACCOUNT);
 		if (caps_out == NULL) {
 			ret = B_NO_MEMORY;
 			goto out_unlock;
@@ -1457,11 +1461,11 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 
 	wake_up_interruptible(&port->buffer_write);
 	nexus_buffer_free(buf);
-	kfree(caps_out);
+	kvfree(caps_out);
 	return B_OK;
 
 out:
-	kfree(caps_out);
+	kvfree(caps_out);
 out_unlock:
 	mutex_unlock(&port->lock);
 	return ret;
