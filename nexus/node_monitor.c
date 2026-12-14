@@ -817,12 +817,17 @@ static void cleanup_expired_moves(struct list_head *expired)
 	}
 }
 
+static void nm_mark_evict_child_vref(struct nexus_mark *mark,
+	const char *name);
+
 static void flush_expired_moves(struct list_head *expired)
 {
 	struct pending_move *pm, *tmp;
 
 	list_for_each_entry_safe(pm, tmp, expired, list) {
 		dispatch_pending_move_from_only(pm);
+		if (pm->old_mark && pm->old_name[0])
+			nm_mark_evict_child_vref(pm->old_mark, pm->old_name);
 		list_del(&pm->list);
 		nm_pending_move_free(pm);
 	}
@@ -1005,6 +1010,44 @@ static int32_t nm_child_vref_mint(struct nexus_mark *mark,
 	return id;
 }
 
+/* Unlinks the cached entry for @name and hands its reference to the caller. */
+static int32_t nm_mark_take_child_vref(struct nexus_mark *mark,
+	const char *name);
+
+/* Does vref @id pin @inode? Unknown identity counts as a mismatch. */
+static bool nm_vref_pins_inode(int32_t id, struct inode *inode)
+{
+	dev_t vdev = 0;
+	ino_t vino = 0;
+
+	return nexus_vref_pinned_inode(id, &vdev, &vino)
+		&& vdev == inode->i_sb->s_dev && vino == inode->i_ino;
+}
+
+/* Forget the cached vref for @name and release its reference. Messages
+ * built from it hold their own references by now. */
+static void nm_mark_evict_child_vref(struct nexus_mark *mark, const char *name)
+{
+	int32_t id = nm_mark_take_child_vref(mark, name);
+
+	if (id >= 0)
+		nexus_vref_drop_kernel_ref(id);
+}
+
+/* Cached vref for @name; with @inode known, one pinning another inode is
+ * stale (the pinned dentry followed a rename) and is evicted. */
+static int32_t nm_mark_lookup_child_vref_checked(struct nexus_mark *mark,
+	const char *name, struct inode *inode)
+{
+	int32_t id = nm_mark_lookup_child_vref(mark, name);
+
+	if (id >= 0 && inode && !nm_vref_pins_inode(id, inode)) {
+		nm_mark_evict_child_vref(mark, name);
+		return -1;
+	}
+	return id;
+}
+
 /* Look up (or mint and cache) the child vref for an event on a child of a
  * watched directory. Rare-ish (create/delete/rename/first stat of a child).
  * The cache is keyed by child name, so a vref minted once (while the child is
@@ -1021,7 +1064,7 @@ static int32_t nm_mark_get_or_mint_child_vref(struct nexus_mark *mark,
 	if (!name || !name[0])
 		return -1;
 
-	id = nm_mark_lookup_child_vref(mark, name);
+	id = nm_mark_lookup_child_vref_checked(mark, name, inode);
 	if (id >= 0)
 		return id;
 
@@ -1185,6 +1228,10 @@ static int32_t nm_mark_take_or_mint_child_vref(struct nexus_mark *mark,
 {
 	int32_t id = nm_mark_take_child_vref(mark, name);
 
+	if (id >= 0 && inode && !nm_vref_pins_inode(id, inode)) {
+		nexus_vref_drop_kernel_ref(id);
+		id = -1;
+	}
 	if (id < 0)
 		id = nm_child_vref_mint(mark, ev_dentry, ev_mnt, inode, name);
 	if (id < 0 && inode)
@@ -2075,6 +2122,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			nexus_vref_drop_kernel_ref(del_child_vref_id);
 		if (mv_dest_vref_id >= 0)
 			nexus_vref_drop_kernel_ref(mv_dest_vref_id);
+		/* The file left this name; its entry follows the file. */
+		if ((mask & FS_MOVED_FROM) && mark_is_dir && mv_new)
+			nm_mark_evict_child_vref(mark, name);
 		kfree(mv_new);
 
 		listener_snaps_free(snap, snap_count);
@@ -2234,7 +2284,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					int32_t cvref;
 
 					pdvref = nm_dir_vref_for_event(parent_mark, dir);
-					cvref = nm_mark_lookup_child_vref(parent_mark, name);
+					cvref = nm_mark_lookup_child_vref_checked(parent_mark,
+						name, inode);
 
 					kmsg_init(&msg2, buf2, sizeof(buf2), B_NODE_MONITOR);
 					kmsg_add_int32(&msg2, "opcode", B_ENTRY_REMOVED);
@@ -2249,6 +2300,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						psnap[pi].token, psnap[pi].cred,
 						psnap[pi].idmap, NM_CHK_DIR_READ,
 						parent_dentry, NULL);
+					nm_mark_evict_child_vref(parent_mark, name);
 				}
 
 				// Parent-walk MOVED_TO -> B_ENTRY_CREATED.
@@ -2297,6 +2349,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	 * splits the event), so we use the refcount we took in MOVED_FROM. */
 	if (move_old_mark && old_mark_in_iter) {
 		/* Its listeners already got the move in the loop above. */
+		if (move_old_name[0])
+			nm_mark_evict_child_vref(move_old_mark, move_old_name);
 		fsnotify_put_mark(&move_old_mark->fs_mark);
 		move_old_mark = NULL;
 	}
@@ -2374,6 +2428,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				NM_CHK_DIR_READ, move_old_parent, NULL);
 		}
 		listener_snaps_free(ssnap, scount);
+		if (move_old_name[0])
+			nm_mark_evict_child_vref(move_old_mark, move_old_name);
 		fsnotify_put_mark(&move_old_mark->fs_mark);
 		move_old_mark = NULL;
 	}
