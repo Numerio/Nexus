@@ -1212,8 +1212,7 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 	if (cap_count > 0 && caps == NULL)
 		return B_BAD_VALUE;
 
-	// Max caps per message
-	if (cap_count > 1024)
+	if (cap_count > PORT_MAX_MESSAGE_CAPS)
 		return B_BAD_VALUE;
 
 	flags &= B_RELATIVE_TIMEOUT | B_ABSOLUTE_TIMEOUT;
