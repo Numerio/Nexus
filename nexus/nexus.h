@@ -14,6 +14,7 @@
 /* Per-port budgets for queued messages; each covers one maximal message. */
 #define PORT_MAX_QUEUED_BYTES (8 * 1024 * 1024)
 #define PORT_MAX_QUEUED_CAPS 16384
+#define NEXUS_MAX_PORTS_PER_TEAM 4096
 #define NEXUS_PORT_MAX_FDS 8
 
 #ifdef __KERNEL__

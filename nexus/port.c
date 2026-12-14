@@ -385,6 +385,7 @@ static void nexus_port_link_locked(struct nexus_port *port,
 	rb_link_node(&port->node, parent, p);
 	rb_insert_color(&port->node, &team->ports);
 	port->team = team;
+	team->nports++;
 	WRITE_ONCE(port->team_id, team->id);
 }
 
@@ -396,6 +397,7 @@ static bool nexus_port_unlink_locked(struct nexus_port *port)
 
 	if (was_linked) {
 		rb_erase(&port->node, &port->team->ports);
+		port->team->nports--;
 		RB_CLEAR_NODE(&port->node);
 	}
 	port->team = NULL;
@@ -559,6 +561,13 @@ long nexus_port_create(struct nexus_team* team, unsigned long arg)
 	port->id = id;
 
 	mutex_lock(&team->lock);
+	if (team->nports >= NEXUS_MAX_PORTS_PER_TEAM) {
+		mutex_unlock(&team->lock);
+		nexus_port_id_free(id);
+		kfree(port);
+		in_data.ret = B_NO_MORE_PORTS;
+		goto out_copy;
+	}
 	mutex_lock(&port->lock);
 	nexus_port_link_locked(port, team);
 	mutex_unlock(&port->lock);

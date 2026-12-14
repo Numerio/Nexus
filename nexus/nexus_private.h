@@ -95,6 +95,8 @@ struct nexus_team {
 
 	struct rb_root			threads;
 	struct rb_root			ports;
+	/* Ports in the tree, guarded by lock. */
+	int						nports;
 
 	/* Namespace the team's port ids resolve in (port_ns.h); 0 while
 	 * enforcement is off. Kernel-stamped cred of the registering
