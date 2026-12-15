@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Copyright (C) 2026 Dario Casalinuovo
+ *
+ * index_store.c: sidecar files and the background rebuild walk for
+ * the nexus index engine. The walk re-creates tree entries from
+ * user.beos.<name> xattrs through the non-journaled apply hooks in
+ * index.c; a successful walk folds the journal and clears the dirty
+ * flag. Runs on system_wq and never blocks the caller.
+ */
+
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/xattr.h>
+#include <linux/namei.h>
+#include <linux/dirent.h>
+#include <linux/stat.h>
+#include <linux/mnt_idmapping.h>
+#include <linux/timekeeping.h>
+#include <linux/workqueue.h>
+#include <linux/string.h>
+#include <linux/version.h>
+
+#include "index_store.h"
+#include "index.h"
+#include "index_journal.h"
+#include "index_journal_fmt.h"
+#include "nexus.h"
+#include "volume.h"
+
+#define st_err(fmt, ...)  pr_err("nexus_idx: ERROR: " fmt, ##__VA_ARGS__)
+#define st_warn(fmt, ...) pr_warn("nexus_idx: WARN: "  fmt, ##__VA_ARGS__)
+#define st_info(fmt, ...) pr_info("nexus_idx: " fmt, ##__VA_ARGS__)
+
+#define IDX_DATA_SUFFIX  ".data"
+#define IDX_DIRTY_SUFFIX ".dirty"
+
+#define IDX_REBUILD_MAX_DEPTH 64
+#define ATTR_PREFIX_STR      "user.beos."
+#define ATTR_PREFIX_STR_LEN  10
+
+/* Same values index.c uses for its marker paths. */
+#ifndef INDEXES_ROOT
+#define INDEXES_ROOT      "/system/indexes"
+#endif
+#ifndef UUID_STR_LEN
+#define UUID_STR_LEN 37
+#endif
+#ifndef IDX_PATH_MAX
+#define IDX_PATH_MAX 384
+#endif
+
+/* Linux 7.2 reworked lookup_one; mirror index.c's guarded helper. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+static inline struct dentry *st_lookup_one(const char *name,
+					   struct dentry *base)
+{
+	struct qstr q = QSTR(name);
+
+	return lookup_one(&nop_mnt_idmap, &q, base);
+}
+#else
+static inline struct dentry *st_lookup_one(const char *name,
+					   struct dentry *base)
+{
+	return lookup_one_len(name, base, strlen(name));
+}
+#endif
+
+/* Replace the trailing suffix of an absolute sibling path. */
+static int idx_sibling_path(const char *data_path, const char *old_sfx,
+			    const char *new_sfx, char *buf, size_t bufsz)
+{
+	size_t base;
+
+	if (strlen(data_path) < strlen(old_sfx))
+		return -EINVAL;
+	base = strlen(data_path) - strlen(old_sfx);
+	if (strcmp(data_path + base, old_sfx) != 0)
+		return -EINVAL;
+	if (base + strlen(new_sfx) + 1 > bufsz)
+		return -ENAMETOOLONG;
+	memcpy(buf, data_path, base);
+	strcpy(buf + base, new_sfx);
+	return 0;
+}
+
+/* Create an empty sibling file; parent must be locked by the caller. */
+static int idx_ensure_sibling(struct dentry *parent_dentry, const char *fname)
+{
+	struct dentry *d;
+	int ret;
+
+	d = st_lookup_one(fname, parent_dentry);
+	if (IS_ERR(d))
+		return PTR_ERR(d);
+
+	if (d_is_positive(d)) {
+		dput(d);
+		return 0;
+	}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+	ret = vfs_create(&nop_mnt_idmap, d_inode(parent_dentry), d, 0644,
+			 NULL);
+#else
+	ret = vfs_create(&nop_mnt_idmap, d_inode(parent_dentry), d, 0644,
+			 false);
+#endif
+	dput(d);
+	return ret;
+}
+
+/* Unlink an absolute path; -ENOENT is not an error. */
+static int idx_unlink_abs(const char *path)
+{
+	struct path parent_path;
+	struct dentry *d;
+	const char *slash;
+	int ret;
+
+	slash = strrchr(path, '/');
+	if (!slash || slash == path)
+		return -EINVAL;
+
+	ret = kern_path(path, LOOKUP_PARENT, &parent_path);
+	if (ret)
+		return (ret == -ENOENT) ? 0 : ret;
+
+	inode_lock(d_inode(parent_path.dentry));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+	{
+		struct qstr q = QSTR(slash + 1);
+
+		d = lookup_one(&nop_mnt_idmap, &q, parent_path.dentry);
+	}
+#else
+	d = lookup_one_len(slash + 1, parent_path.dentry, strlen(slash + 1));
+#endif
+	if (IS_ERR(d)) {
+		ret = PTR_ERR(d);
+	} else if (d_is_positive(d)) {
+		ret = vfs_unlink(&nop_mnt_idmap, d_inode(parent_path.dentry),
+				 d, NULL);
+		dput(d);
+	} else {
+		dput(d);
+		ret = 0;
+	}
+	inode_unlock(d_inode(parent_path.dentry));
+	path_put(&parent_path);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ *
+ * Dirty flag ("<name>.dirty" sibling; presence == rebuild pending)
+ * ------------------------------------------------------------------ */
+
+static int idx_dirty_set_op(const char *data_path)
+{
+	char dirty_path[IDX_PATH_MAX];
+	char uuid_dir[IDX_PATH_MAX];
+	char fname[sizeof(IDX_DIRTY_SUFFIX) + 256];
+	const char *slash;
+	struct path parent_path;
+	int ret;
+
+	ret = idx_sibling_path(data_path, IDX_DATA_SUFFIX, IDX_DIRTY_SUFFIX,
+			       dirty_path, sizeof(dirty_path));
+	if (ret)
+		return ret;
+
+	slash = strrchr(dirty_path, '/');
+	if (!slash || slash == dirty_path)
+		return -EINVAL;
+	if ((size_t)(slash - dirty_path) >= sizeof(uuid_dir))
+		return -ENAMETOOLONG;
+	memcpy(uuid_dir, dirty_path, (size_t)(slash - dirty_path));
+	uuid_dir[slash - dirty_path] = '\0';
+	snprintf(fname, sizeof(fname), "%s", slash + 1);
+
+	ret = kern_path(uuid_dir, LOOKUP_DIRECTORY, &parent_path);
+	if (ret)
+		return ret;
+
+	inode_lock(d_inode(parent_path.dentry));
+	ret = idx_ensure_sibling(parent_path.dentry, fname);
+	inode_unlock(d_inode(parent_path.dentry));
+	path_put(&parent_path);
+	return ret;
+}
+
+static int idx_dirty_clear_op(const char *data_path)
+{
+	char dirty_path[IDX_PATH_MAX];
+	int ret;
+
+	ret = idx_sibling_path(data_path, IDX_DATA_SUFFIX, IDX_DIRTY_SUFFIX,
+			       dirty_path, sizeof(dirty_path));
+	if (ret)
+		return ret;
+
+	return idx_unlink_abs(dirty_path);
+}
+
+int idx_store_dirty_set(const char *data_path)
+{
+	return idx_dirty_set_op(data_path);
+}
+
+int idx_store_dirty_clear(const char *data_path)
+{
+	return idx_dirty_clear_op(data_path);
+}
+
+int idx_store_dirty_exists(const char *data_path)
+{
+	char dirty_path[IDX_PATH_MAX];
+	struct path p;
+	int ret;
+
+	ret = idx_sibling_path(data_path, IDX_DATA_SUFFIX, IDX_DIRTY_SUFFIX,
+			       dirty_path, sizeof(dirty_path));
+	if (ret)
+		return 0;
+	ret = kern_path(dirty_path, 0, &p);
+	if (ret)
+		return 0;
+	path_put(&p);
+	return 1;
+}
+
+/* ------------------------------------------------------------------ *
+ * Background rebuild walk: re-create every tree entry from the
+ * user.beos.<index_name> xattrs of one volume.
+ * ------------------------------------------------------------------ */
+
+struct idx_rebuild_work {
+	struct work_struct	 work;
+	struct inode		*vol_root;	/* s_root, igrab'd */
+	void			*lk;		/* index.c lock ref */
+	char			 index_name[256];
+	char			 data_path[IDX_PATH_MAX];
+};
+
+struct idx_rebuild_iter {
+	struct dir_context	 base;
+	struct path		 root_path;
+	const char		*index_name;
+	char			 xattr_name[XATTR_NAME_MAX + 1];
+	int			 depth;
+	int			 err;
+	u64			 scanned;
+	u64			 indexed;
+};
+
+static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
+			     int namlen, loff_t offset, u64 ino,
+			     unsigned int d_type)
+{
+	struct idx_rebuild_iter *wi =
+		container_of(ctx, struct idx_rebuild_iter, base);
+	char nbuf[256];
+	struct dentry *child;
+	struct inode *inode;
+	bool recurse = false;
+
+	(void)offset;
+	(void)ino;
+	(void)d_type;
+
+	if (namlen <= 0 || namlen > 255)
+		return true;
+	if (name[0] == '.' && (namlen == 1 || (namlen == 2 && name[1] == '.')))
+		return true;
+
+	memcpy(nbuf, name, namlen);
+	nbuf[namlen] = '\0';
+
+	child = st_lookup_one(nbuf, wi->root_path.dentry);
+	if (IS_ERR(child)) {
+		int e = PTR_ERR(child);
+
+		if (e == -ESTALE || e == -ENOENT || e == -ENOTDIR)
+			return true;
+		wi->err = e;
+		return false;
+	}
+
+	inode = d_inode(child);
+	if (!inode) {
+		dput(child);
+		return true;
+	}
+	wi->scanned++;
+
+	if (S_ISREG(inode->i_mode)) {
+		char payload[4 + IDX_VALUE_MAX];
+		ssize_t got;
+
+		got = vfs_getxattr(&nop_mnt_idmap, child, wi->xattr_name,
+				   payload, sizeof(payload));
+		if (got > 4) {
+			/* Attribute payload: 4-byte le type + data (the
+			 * layout the attribute ioctl path writes); the
+			 * index stores the data part. */
+			struct timespec64 ts;
+			s64 now, age;
+			u8 sb, mb;
+			u64 parent_ino = 0;
+			int pret;
+
+			if (wi->root_path.dentry->d_inode)
+				parent_ino =
+				  wi->root_path.dentry->d_inode->i_ino;
+
+			sb = idx_bucket_size((u64)i_size_read(inode));
+			ts = inode_get_mtime(inode);
+			now = (s64)ktime_get_real_seconds();
+			age = now - (s64)ts.tv_sec;
+			if (age < 0)
+				age = 0;
+			mb = idx_bucket_mtime_age((u64)age);
+
+			pret = nexus_index_tree_apply_put(inode,
+					wi->index_name,
+					inode->i_ino, parent_ino,
+					payload + 4, (u32)got - 4,
+					IDX_REC_F_BUCKETS, sb, mb);
+			if (pret)
+				wi->err = pret;
+			else
+				wi->indexed++;
+		}
+	} else if (S_ISDIR(inode->i_mode) &&
+		   wi->depth < IDX_REBUILD_MAX_DEPTH) {
+		recurse = true;
+	}
+
+	if (recurse) {
+		struct idx_rebuild_iter child_it;
+		struct path child_path;
+		struct file *childf;
+		int cret;
+
+		child_path.dentry = child;
+		child_path.mnt = wi->root_path.mnt;
+		path_get(&child_path);
+
+		childf = dentry_open(&child_path,
+				      O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+				      current_cred());
+		if (!IS_ERR(childf)) {
+			memset(&child_it, 0, sizeof(child_it));
+			child_it.base.actor = idx_rebuild_emit;
+			child_it.base.pos = 0;
+			child_it.root_path = child_path;
+			path_get(&child_path);
+			child_it.index_name = wi->index_name;
+			strscpy(child_it.xattr_name, wi->xattr_name,
+				sizeof(child_it.xattr_name));
+			child_it.depth = wi->depth + 1;
+			cret = iterate_dir(childf, &child_it.base);
+			if (cret < 0 && child_it.err == 0)
+				child_it.err = cret;
+			if (child_it.err && !wi->err)
+				wi->err = child_it.err;
+			wi->scanned += child_it.scanned;
+			wi->indexed += child_it.indexed;
+			path_put(&child_it.root_path);
+			fput(childf);
+		} else {
+			cret = PTR_ERR(childf);
+			if (!(cret == -ESTALE || cret == -ENOENT ||
+			      cret == -ENOTDIR) && !wi->err)
+				wi->err = cret;
+		}
+		path_put(&child_path);
+	}
+
+	dput(child);
+	return true;
+}
+
+static void idx_rebuild_work_fn(struct work_struct *work)
+{
+	struct idx_rebuild_work *rw =
+		container_of(work, struct idx_rebuild_work, work);
+	struct idx_rebuild_iter it;
+	struct path vol_path;
+	struct path walk_root;
+	struct file *rootf = NULL;
+	const char *data_path = rw->data_path;
+	char dir[IDX_PATH_MAX];
+	const char *slash;
+	int ret;
+
+	/* Any path on the volume supplies the vfsmount; the data directory
+	 * exists as soon as the index does. */
+	slash = strrchr(data_path, '/');
+	if (!slash || slash == data_path) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if ((size_t)(slash - data_path) >= sizeof(dir)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+	memcpy(dir, data_path, slash - data_path);
+	dir[slash - data_path] = '\0';
+	ret = kern_path(dir, LOOKUP_DIRECTORY, &vol_path);
+	if (ret)
+		goto out;
+
+	/* The walk root is the volume's s_root, on the volume mount. */
+	walk_root.dentry = rw->vol_root->i_sb->s_root;
+	walk_root.mnt = vol_path.mnt;
+	path_get(&walk_root);
+	path_put(&vol_path);
+
+	rootf = dentry_open(&walk_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+			    current_cred());
+	path_put(&walk_root);
+	if (IS_ERR(rootf)) {
+		ret = PTR_ERR(rootf);
+		rootf = NULL;
+		goto out;
+	}
+
+	memset(&it, 0, sizeof(it));
+	it.base.actor = idx_rebuild_emit;
+	it.base.pos = 0;
+	it.root_path = rootf->f_path;
+	path_get(&it.root_path);
+	it.index_name = rw->index_name;
+	snprintf(it.xattr_name, sizeof(it.xattr_name), "%s%s",
+		 ATTR_PREFIX_STR, rw->index_name);
+	it.depth = 0;
+
+	ret = iterate_dir(rootf, &it.base);
+	if (ret < 0 && it.err == 0) {
+		/* keep iterate_dir's error */
+	} else {
+		ret = it.err;
+	}
+
+	st_info("rebuild %s: scanned=%llu indexed=%llu err=%d\n",
+		rw->index_name, (unsigned long long)it.scanned,
+		(unsigned long long)it.indexed, ret);
+
+	path_put(&it.root_path);
+
+out:
+	if (rootf)
+		fput(rootf);
+	/* The walk applied through the tree hooks; fold + reset the
+	 * journal and clear the dirty flag only on full success. */
+	if (ret == 0) {
+		(void)idx_jnl_drain(data_path);
+		(void)idx_store_dirty_clear(data_path);
+		nexus_index_lock_mark_replayed(rw->lk);
+	}
+	nexus_index_lock_rebuild_queued_set(rw->lk, false);
+	iput(rw->vol_root);
+	nexus_index_lock_put(rw->lk);
+	kfree(rw);
+}
+
+int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
+			    const char *data_path)
+{
+	void *lk;
+	struct idx_rebuild_work *rw;
+	int ret;
+
+	if (!any_inode || !index_name || !index_name[0])
+		return -EINVAL;
+
+	lk = nexus_index_lock_get(data_path);
+	if (!lk)
+		return -ENOMEM;
+
+	if (nexus_index_lock_rebuild_queued(lk)) {
+		nexus_index_lock_put(lk);
+		return 0;
+	}
+
+	rw = kzalloc(sizeof(*rw), GFP_KERNEL);
+	if (!rw) {
+		nexus_index_lock_put(lk);
+		return -ENOMEM;
+	}
+	rw->vol_root = igrab(any_inode->i_sb->s_root->d_inode);
+	if (!rw->vol_root) {
+		kfree(rw);
+		nexus_index_lock_put(lk);
+		return -ENOENT;
+	}
+	strscpy(rw->index_name, index_name, sizeof(rw->index_name));
+	strscpy(rw->data_path, data_path, sizeof(rw->data_path));
+	rw->lk = lk; /* transfer the ref taken above */
+	INIT_WORK(&rw->work, idx_rebuild_work_fn);
+	nexus_index_lock_rebuild_queued_set(lk, true);
+
+	ret = queue_work(system_wq, &rw->work);
+	if (!ret) {
+		/* Already queued (cannot happen under the flag, but be
+		 * safe about the transferred refs). */
+		nexus_index_lock_rebuild_queued_set(lk, false);
+		iput(rw->vol_root);
+		nexus_index_lock_put(lk);
+		kfree(rw);
+	}
+	return 0;
+}
+
+int idx_store_unlink_sidecars(const char *data_path)
+{
+	int ret = idx_unlink_abs(data_path);
+
+	(void)idx_jnl_unlink(data_path);
+	(void)idx_dirty_clear_op(data_path);
+	return ret;
+}
+
+int nexus_index_store_init(void)
+{
+	return 0;
+}
+
+void nexus_index_store_exit(void)
+{
+}

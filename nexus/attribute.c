@@ -22,6 +22,7 @@
 #include "node_monitor.h"
 #include "nexus.h"
 #include "volume.h"
+#include "index.h"
 #include "nexus_xattr.h"
 
 #ifndef NEXUS_ATTR_DEBUG
@@ -555,6 +556,21 @@ long nexus_attr_ioctl_write(unsigned long arg)
 		nexus_nm_notify_xattr(inode, xattr_name,
 			attr_existed ? B_ATTR_CAUSE_CHANGED
 				     : B_ATTR_CAUSE_CREATED);
+
+		/* Keep index content in sync when a named index exists for
+		 * this attribute. A failure here must not fail the attribute
+		 * write; the index is best-effort. */
+		if (d_inode(target_file->f_path.dentry->d_parent)) {
+			u64 parent_ino =
+				d_inode(target_file->f_path.dentry->d_parent)->i_ino;
+
+			nexus_index_content_update(inode, req.name,
+				inode->i_ino, parent_ino,
+				new_payload + 4,
+				new_payload_len > 4 ? new_payload_len - 4 : 0,
+				req.type);
+		}
+
 		ret = (int)req.buf_len;
 	}
 
@@ -682,8 +698,11 @@ long nexus_attr_ioctl_remove(unsigned long arg)
 	ret = vfs_removexattr(&nop_mnt_idmap, target_file->f_path.dentry,
 			      xattr_name);
 
-	if (ret == 0)
+	if (ret == 0) {
 		nexus_nm_notify_xattr(inode, xattr_name, B_ATTR_CAUSE_REMOVED);
+		/* Drop the index entry if this attribute is indexed. */
+		nexus_index_content_remove(inode, req.name, inode->i_ino);
+	}
 
 	nexus_attr_lock_release(lk);
 	fput(target_file);
