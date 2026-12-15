@@ -1,5 +1,5 @@
 nexus-objs := nexus_core.o port.o port_ns.o vref.o team_ref.o
-nexus_node_monitor-objs := node_monitor.o query.o attribute.o index.o volume.o
+nexus_node_monitor-objs := node_monitor.o query.o attribute.o index.o index_order.o volume.o
 obj-m := nexus.o area.o nexus_node_monitor.o
 
 KERNEL_SRC  ?= /lib/modules/$(shell uname -r)/build
