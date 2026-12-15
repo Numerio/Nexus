@@ -549,8 +549,12 @@ long nexus_attr_ioctl_write(unsigned long arg)
 			memcpy(new_payload + 4 + req.pos, user_buf, req.buf_len);
 	}
 
+	/* Bracket the vfs write so the fsnotify FS_ATTRIB callback can tell
+	 * our own ioctl-path write from a foreign writer. */
+	nexus_nm_begin_ioctl_notify();
 	ret = vfs_setxattr(&nop_mnt_idmap, target_file->f_path.dentry,
 			   xattr_name, new_payload, new_payload_len, 0);
+	nexus_nm_end_ioctl_notify();
 
 	if (ret == 0) {
 		nexus_nm_notify_xattr(inode, xattr_name,
@@ -695,8 +699,10 @@ long nexus_attr_ioctl_remove(unsigned long arg)
 		return -ENOMEM;
 	}
 
+	nexus_nm_begin_ioctl_notify();
 	ret = vfs_removexattr(&nop_mnt_idmap, target_file->f_path.dentry,
 			      xattr_name);
+	nexus_nm_end_ioctl_notify();
 
 	if (ret == 0) {
 		nexus_nm_notify_xattr(inode, xattr_name, B_ATTR_CAUSE_REMOVED);
@@ -807,18 +813,24 @@ long nexus_attr_ioctl_rename(unsigned long arg)
 	if (ret < 0)
 		goto out_payload;
 
+	nexus_nm_begin_ioctl_notify();
 	ret = vfs_setxattr(&nop_mnt_idmap, to_file->f_path.dentry,
 			   to_xattr, payload, payload_len, 0);
+	nexus_nm_end_ioctl_notify();
 
 	if (ret)
 		goto out_payload;
 
+	nexus_nm_begin_ioctl_notify();
 	ret = vfs_removexattr(&nop_mnt_idmap, from_file->f_path.dentry,
 			      from_xattr);
+	nexus_nm_end_ioctl_notify();
 
 	if (ret) {
+		nexus_nm_begin_ioctl_notify();
 		vfs_removexattr(&nop_mnt_idmap, to_file->f_path.dentry,
 				to_xattr);
+		nexus_nm_end_ioctl_notify();
 		goto out_payload;
 	}
 

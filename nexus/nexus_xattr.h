@@ -39,4 +39,11 @@ static inline const char *nexus_xattr_strip(const char *name)
 	return name + NEXUS_ATTR_PREFIX_LEN;
 }
 
+/* The userspace-facing name for a notification payload: the stripped
+ * form for a prefixed xattr, the name unchanged otherwise. */
+static inline const char *nexus_xattr_userspace_name(const char *name)
+{
+	return nexus_xattr_is_prefixed(name) ? nexus_xattr_strip(name) : name;
+}
+
 #endif /* _NEXUS_XATTR_H */

@@ -53,6 +53,11 @@ uint64_t nexus_node_monitor_dev(void);
 struct inode;
 void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause);
 
+/* Per-CPU guard brackets around attribute.c's ioctl writes; the fsnotify
+ * FS_ATTRIB callback consults it to dedup our own vfs writes. */
+void nexus_nm_begin_ioctl_notify(void);
+void nexus_nm_end_ioctl_notify(void);
+
 #endif // __KERNEL__
 
 

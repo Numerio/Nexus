@@ -982,10 +982,20 @@ bool nexus_query_have_live(void)
 void nexus_query_process_event(struct nexus_query_event *ev)
 {
 	struct q_live *ql;
+	struct dentry *dentry;
+	struct dentry *alias = NULL;
 	int bkt;
 
-	if (!ev || !ev->dentry)
+	if (!ev)
 		return;
+
+	dentry = ev->dentry;
+	if (!dentry && ev->inode) {
+		alias = d_find_any_alias(ev->inode);
+		dentry = alias;
+	}
+	if (!dentry)
+		goto out_iput;
 
 	mutex_lock(&q_live_table_lock);
 	hash_for_each(q_live_table, bkt, ql, node) {
@@ -1005,17 +1015,17 @@ void nexus_query_process_event(struct nexus_query_event *ev)
 		/* The captured name wins over dentry->d_name: a queued
 		 * DELETE may have lost its d_name to the anonymous
 		 * rename the VFS performs on some filesystems. */
-		match = q_eval_node(ctx->parsed.root, ev->dentry, ev->name);
+		match = q_eval_node(ctx->parsed.root, dentry, ev->name);
 		if (!match)
 			continue;
 
 		node_path.mnt = ctx->root_path.mnt;
-		node_path.dentry = ev->dentry;
+		node_path.dentry = dentry;
 		node_vref = nexus_vref_create_from_path(&node_path,
 							Q_VREF_MODE);
 		if (node_vref < 0)
 			continue;
-		dir_vref = q_dir_vref_get(ctx, ev->dentry->d_parent);
+		dir_vref = q_dir_vref_get(ctx, dentry->d_parent);
 		if (dir_vref < 0) {
 			nexus_vref_drop_kernel_ref(node_vref);
 			continue;
@@ -1026,6 +1036,11 @@ void nexus_query_process_event(struct nexus_query_event *ev)
 		nexus_vref_drop_kernel_ref(node_vref);
 	}
 	mutex_unlock(&q_live_table_lock);
+
+	dput(alias);
+out_iput:
+	if (ev->inode)
+		iput(ev->inode);
 }
 
 static int q_live_register(struct query_ctx *ctx, struct q_live **out)

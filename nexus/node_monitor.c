@@ -7,6 +7,7 @@
 #include <linux/fsnotify.h>
 #include <linux/miscdevice.h>
 #include <linux/list.h>
+#include <linux/percpu.h>
 #include <linux/spinlock.h>
 #include <linux/file.h>
 #include <linux/hashtable.h>
@@ -34,6 +35,41 @@ extern struct hlist_head nexus_teams;
 #include "index.h"
 #include "volume.h"
 #include "fs_caps.h"
+
+/* Compat shapes for the FSNOTIFY_EVENT_XATTR payload (kernel patch 0001,
+ * "fsnotify: plumb xattr name and op into FS_ATTRIB events"). On kernels
+ * without it fsnotify never produces this data_type: the new branches are
+ * dead code and behaviour stays bit-identical to unpatched. */
+#ifndef FSNOTIFY_EVENT_XATTR
+#define FSNOTIFY_EVENT_XATTR 4
+enum fsnotify_xattr_op {
+	FSNOTIFY_XATTR_SET = 1,
+	FSNOTIFY_XATTR_REMOVE = 2,
+};
+struct fsnotify_xattr_event {
+	struct inode	*inode;
+	const char	*name;
+	u32		op;
+};
+#endif
+#ifndef FSNOTIFY_MARK_FLAG_WANT_XATTR
+#define FSNOTIFY_MARK_FLAG_WANT_XATTR 0x00000100
+#endif
+
+/* Per-CPU depth bracketed around attribute.c's ioctl writes: the fsnotify
+ * FS_ATTRIB callback uses it to skip self-writes, which already produce one
+ * precise B_ATTR_CHANGED through nexus_nm_notify_xattr. */
+static DEFINE_PER_CPU(int, nexus_nm_ioctl_notify_depth);
+
+void nexus_nm_begin_ioctl_notify(void)
+{
+	*this_cpu_ptr(&nexus_nm_ioctl_notify_depth) += 1;
+}
+
+void nexus_nm_end_ioctl_notify(void)
+{
+	*this_cpu_ptr(&nexus_nm_ioctl_notify_depth) -= 1;
+}
 
 #ifndef NEXUS_NM_DEBUG
 #define NEXUS_NM_DEBUG 0
@@ -600,13 +636,13 @@ static bool nm_dispatch_check(struct deferred_notification *notif)
 /* Enqueue one live-query event. Atomic-context safe: one bounded
  * allocation plus a dentry ref; never sleeps, never walks listeners. */
 static void nm_queue_query_event(u32 opcode, dev_t device,
-	struct dentry *dentry, const char *name)
+	struct dentry *dentry, struct inode *inode, const char *name)
 {
 	struct nm_query_item *item;
 	unsigned long flags;
 	bool over_cap;
 
-	if (!nexus_query_have_live() || !dentry)
+	if (!nexus_query_have_live() || !inode)
 		return;
 
 	item = kmalloc(sizeof(*item), GFP_ATOMIC);
@@ -617,7 +653,9 @@ static void nm_queue_query_event(u32 opcode, dev_t device,
 
 	item->ev.opcode = opcode;
 	item->ev.device = device;
-	item->ev.dentry = dget(dentry);
+	item->ev.dentry = dentry ? dget(dentry) : NULL;
+	item->ev.inode = inode;
+	ihold(inode);
 	strscpy(item->ev.name, name ? name : "", sizeof(item->ev.name));
 
 	spin_lock_irqsave(&nm_dispatch_lock, flags);
@@ -630,6 +668,7 @@ static void nm_queue_query_event(u32 opcode, dev_t device,
 
 	if (over_cap) {
 		dput(item->ev.dentry);
+		iput(item->ev.inode);
 		kfree(item);
 		nm_warn(
 			"query event queue full (>%u); dropping event\n",
@@ -1566,6 +1605,10 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	struct dentry *ev_dentry = NULL;
 	struct vfsmount *ev_mnt = NULL;
 	const char *name;
+	/* Set only when the kernel carries the FSNOTIFY_EVENT_XATTR payload
+	 * (kernel patch 0001); NULL on unpatched kernels. */
+	const char *xattr_name = NULL;
+	u32 xattr_op = 0;
 	dev_t device;
 	ino_t ino;
 
@@ -1580,7 +1623,15 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	atomic_inc(&stat_events);
 #endif
 
-	if (data) {
+	if (data_type == FSNOTIFY_EVENT_XATTR) {
+		const struct fsnotify_xattr_event *xi = data;
+
+		if (xi && xi->inode) {
+			inode = xi->inode;
+			xattr_name = xi->name;
+			xattr_op = xi->op;
+		}
+	} else if (data) {
 		const struct path *path = fsnotify_data_path(data, data_type);
 
 		inode = fsnotify_data_inode(data, data_type);
@@ -1625,12 +1676,22 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			qop = B_ENTRY_REMOVED;
 		else if (mask & (FS_MOVED_FROM | FS_MOVED_TO | FS_MOVE_SELF))
 			qop = B_ENTRY_MOVED;
-		else if (mask & FS_ATTRIB)
-			qop = B_STAT_CHANGED;
+		else if (mask & FS_ATTRIB) {
+			/* An xattr-context FS_ATTRIB upgrades the coarse
+			 * B_STAT_CHANGED to a precise B_ATTR_CHANGED so live-
+			 * query name filtering is exact for foreign writers;
+			 * chmod/chown/utime (no payload) keeps today's shape. */
+			if (xattr_name && xattr_name[0])
+				qop = B_ATTR_CHANGED;
+			else
+				qop = B_STAT_CHANGED;
+		}
 
 		if (qop)
-			nm_queue_query_event(qop, device, ev_dentry,
-				name && name[0] ? name : NULL);
+			nm_queue_query_event(qop, device, ev_dentry, inode,
+				(xattr_name && xattr_name[0])
+					? nexus_xattr_userspace_name(xattr_name)
+					: (name && name[0] ? name : NULL));
 	}
 
 	if (mask & FS_RENAME) {
@@ -2220,10 +2281,39 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
-			// FS_ATTRIB with B_WATCH_ATTR is not handled here. Attribute
-			// changes are emitted by attribute.c via nexus_nm_notify_xattr,
-			// which has the real attribute name. Foreign setxattr is not
-			// observed.
+			/* FS_ATTRIB with B_WATCH_ATTR, foreign writers only:
+			 * the payload (kernel patch 0001) carries the name;
+			 * SET maps to B_ATTR_CAUSE_CHANGED (existence is not
+			 * knowable without getxattr), REMOVE to REMOVED. Self-
+			 * writes are skipped: the ioctl path already emitted
+			 * its precise event. Unpatched kernels never enter. */
+			if ((mask & FS_ATTRIB) && (lflags & B_WATCH_ATTR)
+			    && xattr_name && xattr_name[0]
+			    && !*this_cpu_ptr(&nexus_nm_ioctl_notify_depth)) {
+				char abuf[KMSG_BUFFER_SIZE];
+				struct kmsg_builder amsg;
+
+				kmsg_init(&amsg, abuf, sizeof(abuf),
+					B_NODE_MONITOR);
+				kmsg_add_int32(&amsg, "opcode", B_ATTR_CHANGED);
+				kmsg_add_uint64(&amsg, "device",
+					(uint64_t)device);
+				kmsg_add_noderef(&amsg, "virtual:node",
+					sentinel, (int64_t)node_vref_id);
+				if (dir_vref_id >= 0)
+					kmsg_add_entryref(&amsg,
+						"virtual:directory", sentinel,
+						(int64_t)dir_vref_id, "");
+				kmsg_add_string(&amsg, "attr",
+					nexus_xattr_userspace_name(xattr_name));
+				kmsg_add_int32(&amsg, "cause",
+					(xattr_op == FSNOTIFY_XATTR_REMOVE)
+						? B_ATTR_CAUSE_REMOVED
+						: B_ATTR_CAUSE_CHANGED);
+				queue_notification_checked(&amsg, port, token,
+					snap[i].cred, snap[i].idmap,
+					NM_CHK_REACHABLE, NULL, node_dentry);
+			}
 
 			// FS_CLOSE_WRITE -> B_STAT_CHANGED. Linux fires it once when a
 			// writer closes, matching the final size+mtime update. FS_MODIFY
@@ -2693,6 +2783,9 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 	}
 
 	fsnotify_init_mark(&mark->fs_mark, nexus_fsn_group);
+	/* Opt in to the FSNOTIFY_EVENT_XATTR payload (kernel patch 0001);
+	 * the bit is inert on kernels without it. */
+	mark->fs_mark.flags |= FSNOTIFY_MARK_FLAG_WANT_XATTR;
 	INIT_LIST_HEAD(&mark->listeners);
 	INIT_LIST_HEAD(&mark->children_vrefs);
 	spin_lock_init(&mark->lock);
@@ -3869,6 +3962,7 @@ static void __exit nexus_node_monitor_exit(void)
 		list_for_each_entry_safe(qitem, tqitem, &nm_query_queue, list) {
 			list_del(&qitem->list);
 			dput(qitem->ev.dentry);
+			iput(qitem->ev.inode);
 			kfree(qitem);
 		}
 		nm_query_depth = 0;

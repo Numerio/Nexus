@@ -11,13 +11,17 @@
 #include <linux/limits.h>
 
 struct dentry;
+struct inode;
 
 /* One deferred fsnotify event for the live-query fan-out; owned by
- * the dispatch queue item until process_event returns. */
+ * the dispatch queue item until process_event returns. Either the
+ * dentry or the ihold'd inode is set; the worker resolves an inode
+ * to an alias dentry when the event payload carried no dentry. */
 struct nexus_query_event {
 	u32		opcode;
 	dev_t		device;
 	struct dentry	*dentry;
+	struct inode	*inode;
 	char		name[NAME_MAX + 1];
 };
 
