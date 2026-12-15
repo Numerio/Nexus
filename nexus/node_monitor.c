@@ -476,6 +476,18 @@ static struct workqueue_struct *nm_dispatch_wq;
 static void nm_dispatch_work(struct work_struct *w);
 static DECLARE_WORK(nm_dispatch_work_item, nm_dispatch_work);
 
+/* Deferred live-query events share the dispatch work item. The
+ * fsnotify callback only pins the dentry and enqueues; predicate
+ * evaluation and vref minting happen on the worker. */
+struct nm_query_item {
+	struct list_head		list;
+	struct nexus_query_event	ev;
+};
+static LIST_HEAD(nm_query_queue);
+static unsigned int nm_query_depth;
+#define NM_QUERY_MAX_DEPTH 2048
+static void send_queued_notifications(void);
+
 static void queue_notification_checked(struct kmsg_builder *msg,
 	port_id port, uint32_t token, const struct cred *cred,
 	struct mnt_idmap *idmap, enum nm_check_kind kind,
@@ -585,9 +597,53 @@ static bool nm_dispatch_check(struct deferred_notification *notif)
 	return ok;
 }
 
+/* Enqueue one live-query event. Atomic-context safe: one bounded
+ * allocation plus a dentry ref; never sleeps, never walks listeners. */
+static void nm_queue_query_event(u32 opcode, dev_t device,
+	struct dentry *dentry, const char *name)
+{
+	struct nm_query_item *item;
+	unsigned long flags;
+	bool over_cap;
+
+	if (!nexus_query_have_live() || !dentry)
+		return;
+
+	item = kmalloc(sizeof(*item), GFP_ATOMIC);
+	if (!item) {
+		nm_warn("failed to allocate query event\n");
+		return;
+	}
+
+	item->ev.opcode = opcode;
+	item->ev.device = device;
+	item->ev.dentry = dget(dentry);
+	strscpy(item->ev.name, name ? name : "", sizeof(item->ev.name));
+
+	spin_lock_irqsave(&nm_dispatch_lock, flags);
+	over_cap = nm_query_depth >= NM_QUERY_MAX_DEPTH;
+	if (!over_cap) {
+		list_add_tail(&item->list, &nm_query_queue);
+		nm_query_depth++;
+	}
+	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+
+	if (over_cap) {
+		dput(item->ev.dentry);
+		kfree(item);
+		nm_warn(
+			"query event queue full (>%u); dropping event\n",
+			NM_QUERY_MAX_DEPTH);
+		return;
+	}
+
+	send_queued_notifications();
+}
+
 static void nm_dispatch_work(struct work_struct *w)
 {
 	struct deferred_notification *notif;
+	struct nm_query_item *qitem;
 	unsigned long flags;
 
 	(void)w;
@@ -624,6 +680,23 @@ static void nm_dispatch_work(struct work_struct *w)
 	}
 
 	nm_chk_cache_reset();
+
+	for (;;) {
+		spin_lock_irqsave(&nm_dispatch_lock, flags);
+		qitem = list_first_entry_or_null(&nm_query_queue,
+			struct nm_query_item, list);
+		if (qitem) {
+			list_del(&qitem->list);
+			nm_query_depth--;
+		}
+		spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+		if (!qitem)
+			break;
+
+		nexus_query_process_event(&qitem->ev);
+		dput(qitem->ev.dentry);
+		kfree(qitem);
+	}
 }
 
 static void send_queued_notifications(void)
@@ -1540,6 +1613,25 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 	if (!mask)
 		return 0;
+
+	/* Live queries: defer to the dispatch worker. The fsnotify
+	 * callback is atomic and predicate evaluation may sleep. */
+	{
+		u32 qop = 0;
+
+		if (mask & FS_CREATE)
+			qop = B_ENTRY_CREATED;
+		else if (mask & FS_DELETE)
+			qop = B_ENTRY_REMOVED;
+		else if (mask & (FS_MOVED_FROM | FS_MOVED_TO | FS_MOVE_SELF))
+			qop = B_ENTRY_MOVED;
+		else if (mask & FS_ATTRIB)
+			qop = B_STAT_CHANGED;
+
+		if (qop)
+			nm_queue_query_event(qop, device, ev_dentry,
+				name && name[0] ? name : NULL);
+	}
 
 	if (mask & FS_RENAME) {
 		if (ev_dentry)
@@ -3770,6 +3862,16 @@ static void __exit nexus_node_monitor_exit(void)
 			nm_vref_drop_op);
 		list_del(&notif->list);
 		kfree(notif);
+	}
+	{
+		struct nm_query_item *qitem, *tqitem;
+
+		list_for_each_entry_safe(qitem, tqitem, &nm_query_queue, list) {
+			list_del(&qitem->list);
+			dput(qitem->ev.dentry);
+			kfree(qitem);
+		}
+		nm_query_depth = 0;
 	}
 	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
 
