@@ -1146,7 +1146,8 @@ long nexus_index_ioctl_stat(unsigned long arg)
 	if (ret)
 		goto out_path;
 
-	req.size              = nexus_index_content_size(inode, req.name);
+	/* The store is shared across users: its size is not theirs to see. */
+	req.size = 0;
 	req.modification_time = (__s64)kst.mtime.tv_sec;
 	req.creation_time     = (__s64)kst.ctime.tv_sec;
 	req.uid               = 0;
