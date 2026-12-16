@@ -207,7 +207,22 @@ static void idx_store_creds_put(struct cred *c, const struct cred *old)
 	put_cred(c);
 }
 
-static int ensure_dir(const char *path)
+static int idx_tighten_mode(struct dentry *d, umode_t mode)
+{
+	struct inode *inode = d_inode(d);
+	struct iattr ia = {
+		.ia_valid = ATTR_MODE | ATTR_CTIME,
+		.ia_mode = (inode->i_mode & ~0777) | (inode->i_mode & 0777 & mode),
+	};
+	int ret;
+
+	inode_lock(inode);
+	ret = notify_change(&nop_mnt_idmap, d, &ia, NULL);
+	inode_unlock(inode);
+	return ret;
+}
+
+static int ensure_dir(const char *path, umode_t mode)
 {
 	struct path parent_path;
 	struct dentry *child;
@@ -242,11 +257,16 @@ static int ensure_dir(const char *path)
 
 	if (d_is_positive(child)) {
 		ret = d_is_dir(child) ? 0 : -ENOTDIR;
+		inode_unlock(d_inode(parent_path.dentry));
+		/* A directory made before the mode was tightened: tighten it. */
+		if (!ret && (d_inode(child)->i_mode & 0777 & ~mode))
+			ret = idx_tighten_mode(child, mode);
 		dput(child);
-		goto out_unlock;
+		path_put(&parent_path);
+		return ret;
 	}
 
-	ret = nexus_vfs_mkdir(d_inode(parent_path.dentry), child, 0755);
+	ret = nexus_vfs_mkdir(d_inode(parent_path.dentry), child, mode);
 	dput(child);
 
 out_unlock:
@@ -313,7 +333,7 @@ static int idx_scan_dir(const char *dir, struct idx_ent *ents, int max,
 }
 
 static int idx_make_marker(const char *dir, const char *name, __u32 type,
-			   __u32 flags)
+			   __u32 flags, umode_t mode)
 {
 	struct path parent_path;
 	struct dentry *marker;
@@ -337,7 +357,7 @@ static int idx_make_marker(const char *dir, const char *name, __u32 type,
 		goto out_dput;
 	}
 
-	ret = nexus_vfs_create(d_inode(parent_path.dentry), marker, 0644);
+	ret = nexus_vfs_create(d_inode(parent_path.dentry), marker, mode);
 	if (ret)
 		goto out_dput;
 
@@ -480,20 +500,20 @@ static int idx_migrate_volume(const char *uuid)
 				goto out;
 		}
 
-		ret = ensure_dir(sys_dir);
+		ret = ensure_dir(sys_dir, 0755);
 		if (ret)
 			goto out;
 		for (i = 0; i < n; i++) {
 			ret = idx_make_marker(sys_dir, ents[i].name,
-					      ents[i].type, ents[i].flags);
+					      ents[i].type, ents[i].flags, 0644);
 			if (ret && ret != -EEXIST)
 				goto out;
 		}
 	} while (n == IDX_MIGRATE_BATCH);
 
-	ret = ensure_dir(sys_dir);
+	ret = ensure_dir(sys_dir, 0755);
 	if (!ret)
-		ret = ensure_dir(users_dir);
+		ret = ensure_dir(users_dir, 0711);
 out:
 	mutex_unlock(&idx_migrate_lock);
 	idx_store_creds_put(c, old);
@@ -502,19 +522,19 @@ out:
 }
 
 /* Make sure the caller's own directory exists (store creds required). */
-static int ensure_indexes_tree(const char *uuid)
+static int ensure_indexes_tree(const char *uuid, bool admin, __u32 uid)
 {
 	char path[IDX_PATH_MAX];
 	int ret;
 
-	ret = ensure_dir(INDEXES_ROOT);
+	ret = ensure_dir(INDEXES_ROOT, 0755);
 	if (ret)
 		return ret;
 
 	ret = build_uuid_dir_path(uuid, path, sizeof(path));
 	if (ret)
 		return ret;
-	ret = ensure_dir(path);
+	ret = ensure_dir(path, 0755);
 	if (ret)
 		return ret;
 
@@ -522,12 +542,13 @@ static int ensure_indexes_tree(const char *uuid)
 	if (ret)
 		return ret;
 
-	if (idx_caller_is_admin())
+	if (admin)
 		return 0;
-	ret = build_user_dir_path(uuid, idx_caller_uid(), path, sizeof(path));
+	ret = build_user_dir_path(uuid, uid, path, sizeof(path));
 	if (ret)
 		return ret;
-	return ensure_dir(path);
+	/* Private: only the store (root) may look inside. */
+	return ensure_dir(path, 0700);
 }
 
 /* Look the marker up in the caller's directory, then in system/. */
@@ -657,10 +678,10 @@ static int idx_data_attach(struct inode *inode, const char *uuid,
 	if (ret != -ENOENT)
 		goto out;
 
-	ret = ensure_dir(dir);
+	ret = ensure_dir(dir, 0755);
 	if (ret && ret != -EEXIST)
 		goto out;
-	ret = idx_make_marker(dir, name, type, flags);
+	ret = idx_make_marker(dir, name, type, flags, 0600);
 	if (ret)
 		goto out;
 	if (inode)
@@ -933,6 +954,8 @@ long nexus_index_ioctl_create(unsigned long arg)
 	const struct cred *old;
 	struct cred *c;
 	unsigned int count = 0;
+	bool admin;
+	__u32 uid;
 	int ret;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
@@ -956,17 +979,20 @@ long nexus_index_ioctl_create(unsigned long arg)
 	if (ret)
 		goto out_fput;
 
+	/* Caller identity before the store creds replace fsuid. */
+	admin = idx_caller_is_admin();
+	uid = idx_caller_uid();
 	c = idx_store_creds(&old);
 	if (!c) {
 		ret = -ENOMEM;
 		goto out_fput;
 	}
 
-	ret = ensure_indexes_tree(uuid);
+	ret = ensure_indexes_tree(uuid, admin, uid);
 	if (ret)
 		goto out_creds;
 
-	if (!idx_caller_is_admin()) {
+	if (!admin) {
 		ret = idx_scan_dir(dir, NULL, 0, &count);
 		if (ret < 0)
 			goto out_creds;
@@ -980,7 +1006,7 @@ long nexus_index_ioctl_create(unsigned long arg)
 	if (ret)
 		goto out_creds;
 
-	ret = idx_make_marker(dir, req.name, req.type, req.flags);
+	ret = idx_make_marker(dir, req.name, req.type, req.flags, 0600);
 	if (ret)
 		idx_data_release(uuid, req.name);
 
@@ -1491,7 +1517,7 @@ static int idx_ensure_data_path_locked(const char *data_path)
 		dput(d);
 		ret = 0;
 	} else {
-		ret = nexus_vfs_create(d_inode(parent_path.dentry), d, 0644);
+		ret = nexus_vfs_create(d_inode(parent_path.dentry), d, 0600);
 		dput(d);
 	}
 	inode_unlock(d_inode(parent_path.dentry));
