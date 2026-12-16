@@ -17,6 +17,7 @@
 #include <linux/pid_namespace.h>
 #include <linux/random.h>
 #include <linux/sched/signal.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -800,4 +801,27 @@ nexus_vref_team_exit(pid_t team)
 		drain_all_locked(true);
 
 	mutex_unlock(&fd_map_lock);
+}
+
+/* /proc/nexus/vrefs: id, refs, owning teams, path. Root only. */
+int nexus_vrefs_show(struct seq_file *m, void *v)
+{
+	struct nexus_vref *entry;
+	struct nexus_vref_slot *slot;
+	int bkt;
+
+	mutex_lock(&fd_map_lock);
+	hash_for_each(fd_hashmap, bkt, entry, node) {
+		seq_printf(m, "%d\t%u\t", entry->id,
+			   kref_read(&entry->ref_count));
+		mutex_lock(&entry->slots_lock);
+		list_for_each_entry(slot, &entry->slots, node)
+			seq_printf(m, "%d,", slot->owner_team);
+		mutex_unlock(&entry->slots_lock);
+		seq_putc(m, '\t');
+		seq_path(m, &entry->path, "\t\n");
+		seq_putc(m, '\n');
+	}
+	mutex_unlock(&fd_map_lock);
+	return 0;
 }

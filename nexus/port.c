@@ -2175,6 +2175,18 @@ static int nexus_ports_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+static int nexus_vrefs_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, nexus_vrefs_show, NULL);
+}
+
+static const struct proc_ops nexus_vrefs_proc_ops = {
+	.proc_open = nexus_vrefs_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
 static int nexus_ports_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, nexus_ports_show, NULL);
@@ -2207,6 +2219,7 @@ int nexus_port_proc_init(void)
 		nexus_port_slot_gen = NULL;
 		return -ENOMEM;
 	}
+	proc_create("vrefs", 0400, nexus_proc_root, &nexus_vrefs_proc_ops);
 	return 0;
 }
 

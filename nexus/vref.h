@@ -30,4 +30,7 @@ bool               nexus_vref_caller_owns(struct nexus_vref *entry);
 int                nexus_vref_mint_slot_for(struct nexus_vref *entry,
                        pid_t target_team, uint64_t *out_key);
 
+struct seq_file;
+int                nexus_vrefs_show(struct seq_file *m, void *v);
+
 #endif
