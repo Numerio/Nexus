@@ -458,15 +458,15 @@ long nexus_attr_ioctl_write(unsigned long arg)
 	if (ret)
 		goto out_fput;
 
-	if (req.buf_len > (64ULL * 1024 * 1024)) {
+	if (req.pos < 0) {
 		ret = -EINVAL;
 		goto out_user_buf;
 	}
-	/* pos is a byte offset into the attr payload; a fuzzed huge pos
-	 * must not drive kvmalloc past INT_MAX (WARN_ON in __kvmalloc). */
-	if (req.pos < 0 ||
-	    (u64)req.pos + (u64)req.buf_len > (64ULL * 1024 * 1024)) {
-		ret = -EINVAL;
+	/* Type word plus data must fit one xattr: vfs_setxattr does not
+	 * check XATTR_SIZE_MAX, and xfs corrupts its metadata past it. */
+	if (req.buf_len > XATTR_SIZE_MAX - 4
+	    || (u64)req.pos + (u64)req.buf_len > XATTR_SIZE_MAX - 4) {
+		ret = -E2BIG;
 		goto out_user_buf;
 	}
 
