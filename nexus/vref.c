@@ -263,7 +263,7 @@ nexus_vref_add_slot(struct nexus_vref *entry, vref_key *out_key)
 		nexus_vref_backing_mode(entry), out_key);
 }
 
-static bool
+bool
 nexus_vref_caller_owns(struct nexus_vref *entry)
 {
 	struct nexus_vref_slot *s;

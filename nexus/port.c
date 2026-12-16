@@ -1420,6 +1420,14 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 				ret = B_BAD_VALUE;
 				goto err_caps_acquired;
 			}
+			if (from_user
+					&& !nexus_vref_caller_owns(caps_arr[i].vref)) {
+				/* err_caps_acquired drops indexes < i. */
+				nexus_vref_kref_release(caps_arr[i].vref);
+				caps_arr[i].vref = NULL;
+				ret = B_NOT_ALLOWED;
+				goto err_caps_acquired;
+			}
 			caps_arr[i].buffer_offset = caps_tmp[i].buffer_offset;
 		}
 		if (from_user)
