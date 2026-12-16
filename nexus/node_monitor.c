@@ -1350,16 +1350,19 @@ static bool nm_dir_has_mark(dev_t device, ino_t ino)
 
 /* MOVED_FROM runs after the rename. If the destination has no mark no
  * MOVED_TO will come: return its vref and new name to complete the move
- * now, or -1 when it is watched or unknown. */
+ * now, or -1 when it is watched or unknown. On success *dest_dir gets a
+ * dget'd reference to the destination parent; caller dputs. */
 static int32_t nm_move_unwatched_dest(struct nexus_mark *mark,
 	struct dentry *ev_dentry, struct vfsmount *ev_mnt,
-	struct inode *inode, struct nm_new_name *nn)
+	struct inode *inode, struct nm_new_name *nn,
+	struct dentry **dest_dir)
 {
 	struct dentry *alias = NULL, *child = ev_dentry, *pd;
 	struct vfsmount *mnt = ev_mnt ? ev_mnt : mark->mnt;
 	int32_t id = -1;
 	unsigned int nofs;
 
+	*dest_dir = NULL;
 	if (!child && inode && inode->i_sb->s_dev == mark->device) {
 		alias = d_find_alias(inode);
 		child = alias;
@@ -1380,6 +1383,7 @@ static int32_t nm_move_unwatched_dest(struct nexus_mark *mark,
 			spin_lock(&child->d_lock);
 			strscpy(nn->name, child->d_name.name, sizeof(nn->name));
 			spin_unlock(&child->d_lock);
+			*dest_dir = dget(pd);
 		}
 	}
 	dput(pd);
@@ -1392,7 +1396,7 @@ static noinline void nm_queue_move_out(dev_t device, int32_t from_dir,
 	const char *from_name, int32_t to_dir, const char *to_name,
 	int32_t child, port_id port, uint32_t token,
 	const struct cred *cred, struct mnt_idmap *idmap,
-	struct dentry *check_dir)
+	struct dentry *check_dir, struct dentry *other_dir, bool far_side)
 {
 	char buf[KMSG_BUFFER_SIZE];
 	struct kmsg_builder msg;
@@ -1412,8 +1416,26 @@ static noinline void nm_queue_move_out(dev_t device, int32_t from_dir,
 			(int64_t)child);
 	kmsg_add_string(&msg, "name", to_name);
 	kmsg_add_string(&msg, "from name", from_name);
+	/* Others get a plain removal. */
 	queue_notification_checked(&msg, port, token, cred, idmap,
-		NM_CHK_DIR_READ, check_dir, NULL);
+		far_side ? NM_CHK_DIR_READ_PAIR : NM_CHK_DIR_READ,
+		check_dir, far_side ? other_dir : NULL);
+	if (!far_side)
+		return;
+
+	kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
+	kmsg_add_int32(&msg, "opcode", B_ENTRY_REMOVED);
+	kmsg_add_uint64(&msg, "device", (uint64_t)device);
+	if (from_dir >= 0)
+		kmsg_add_entryref(&msg, "virtual:directory", sentinel,
+			(int64_t)from_dir, from_name);
+	if (child >= 0)
+		kmsg_add_noderef(&msg, "virtual:node", sentinel,
+			(int64_t)child);
+	if (from_name && from_name[0])
+		kmsg_add_string(&msg, "name", from_name);
+	queue_notification_checked(&msg, port, token, cred, idmap,
+		NM_CHK_DIR_READ_ALONE, check_dir, other_dir);
 }
 
 /* A move from an unwatched dir reaches the destination as FS_MOVED_TO,
@@ -1519,7 +1541,8 @@ static void nm_handle_rename(struct fsnotify_group *group,
 					old_name, mark->vref_id, new_name,
 					child_vref, snap[i].port,
 					snap[i].token, snap[i].cred,
-					snap[i].idmap, rename_parent);
+					snap[i].idmap, rename_parent,
+					NULL, false);
 			}
 			dput(rename_parent);
 			listener_snaps_free(snap, count);
@@ -1975,6 +1998,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 		int32_t mv_dest_vref_id = -1;
 		bool mv_dest_tried = false;
 		struct nm_new_name *mv_new = NULL;
+		/* dget'd by nm_move_unwatched_dest, dput below. */
+		struct dentry *mv_dest_parent = NULL;
 
 		fs_mark = iter_info->marks[type];
 		if (!fs_mark)
@@ -2298,7 +2323,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 							nm_move_unwatched_dest(
 								mark, ev_dentry,
 								ev_mnt, inode,
-								mv_new);
+								mv_new,
+								&mv_dest_parent);
 						if (mv_dest_vref_id < 0) {
 							kfree(mv_new);
 							mv_new = NULL;
@@ -2310,7 +2336,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						name, mv_dest_vref_id,
 						mv_new->name, move_child_vref,
 						port, token, snap[i].cred,
-						snap[i].idmap, parent_dentry);
+						snap[i].idmap, parent_dentry,
+						mv_dest_parent, true);
 					continue;
 				}
 
@@ -2397,8 +2424,29 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					kmsg_add_string(&msg, "name", name);
 				if (old_name[0])
 					kmsg_add_string(&msg, "from name", old_name);
+				/* Others get a plain creation. */
 				queue_notification_checked(&msg, port, token,
-				snap[i].cred, snap[i].idmap, NM_CHK_DIR_READ, parent_dentry, NULL);
+					snap[i].cred, snap[i].idmap,
+					NM_CHK_DIR_READ_PAIR, parent_dentry,
+					move_old_parent);
+
+				kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
+				kmsg_add_int32(&msg, "opcode", B_ENTRY_CREATED);
+				kmsg_add_uint64(&msg, "device", (uint64_t)device);
+
+				if (to_dir_vref_id >= 0)
+					kmsg_add_entryref(&msg, "virtual:directory",
+						sentinel, (int64_t)to_dir_vref_id, name);
+
+				if (child_vref_id >= 0)
+					kmsg_add_noderef(&msg, "virtual:node",
+						sentinel, (int64_t)child_vref_id);
+				if (name && name[0])
+					kmsg_add_string(&msg, "name", name);
+				queue_notification_checked(&msg, port, token,
+					snap[i].cred, snap[i].idmap,
+					NM_CHK_DIR_READ_ALONE, parent_dentry,
+					move_old_parent);
 			}
 
 			/* Legacy drivers emit B_STAT_CHANGED on write only
@@ -2623,6 +2671,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 		/* The file left this name; its entry follows the file. */
 		if ((mask & FS_MOVED_FROM) && mark_is_dir && mv_new)
 			nm_mark_evict_child_vref(mark, name);
+		if (mv_dest_parent)
+			dput(mv_dest_parent);
 		kfree(mv_new);
 
 		listener_snaps_free(snap, snap_count);
