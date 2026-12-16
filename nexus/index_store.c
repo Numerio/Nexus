@@ -2,11 +2,7 @@
 /*
  * Copyright (C) 2026 Dario Casalinuovo
  *
- * index_store.c: sidecar files and the background rebuild walk for
- * the nexus index engine. The walk re-creates tree entries from
- * user.beos.<name> xattrs through the non-journaled apply hooks in
- * index.c; a successful walk folds the journal and clears the dirty
- * flag. Runs on system_wq and never blocks the caller.
+ * index_store.c: sidecar files and the background rebuild walk.
  */
 
 #include <linux/kernel.h>
@@ -29,6 +25,8 @@
 #include "index_journal.h"
 #include "index_journal_fmt.h"
 #include "nexus.h"
+#include "nexus_vfs_compat.h"
+#include "nexus_xattr.h"
 #include "volume.h"
 
 #define st_err(fmt, ...)  pr_err("nexus_idx: ERROR: " fmt, ##__VA_ARGS__)
@@ -39,8 +37,8 @@
 #define IDX_DIRTY_SUFFIX ".dirty"
 
 #define IDX_REBUILD_MAX_DEPTH 64
-#define ATTR_PREFIX_STR      "user.beos."
-#define ATTR_PREFIX_STR_LEN  10
+#define ATTR_PREFIX_STR      NEXUS_ATTR_PREFIX
+#define ATTR_PREFIX_STR_LEN  NEXUS_ATTR_PREFIX_LEN
 
 /* Same values index.c uses for its marker paths. */
 #ifndef INDEXES_ROOT
@@ -53,22 +51,7 @@
 #define IDX_PATH_MAX 384
 #endif
 
-/* Linux 7.2 reworked lookup_one; mirror index.c's guarded helper. */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-static inline struct dentry *st_lookup_one(const char *name,
-					   struct dentry *base)
-{
-	struct qstr q = QSTR(name);
-
-	return lookup_one(&nop_mnt_idmap, &q, base);
-}
-#else
-static inline struct dentry *st_lookup_one(const char *name,
-					   struct dentry *base)
-{
-	return lookup_one_len(name, base, strlen(name));
-}
-#endif
+#define st_lookup_one nexus_lookup_one
 
 /* Replace the trailing suffix of an absolute sibling path. */
 static int idx_sibling_path(const char *data_path, const char *old_sfx,
@@ -103,13 +86,7 @@ static int idx_ensure_sibling(struct dentry *parent_dentry, const char *fname)
 		return 0;
 	}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	ret = vfs_create(&nop_mnt_idmap, d_inode(parent_dentry), d, 0644,
-			 NULL);
-#else
-	ret = vfs_create(&nop_mnt_idmap, d_inode(parent_dentry), d, 0644,
-			 false);
-#endif
+	ret = nexus_vfs_create(d_inode(parent_dentry), d, 0600);
 	dput(d);
 	return ret;
 }
@@ -126,7 +103,16 @@ static int idx_unlink_abs(const char *path)
 	if (!slash || slash == path)
 		return -EINVAL;
 
-	ret = kern_path(path, LOOKUP_PARENT, &parent_path);
+	{
+		char dir[IDX_PATH_MAX];
+		size_t dlen = slash - path;
+
+		if (dlen >= sizeof(dir))
+			return -ENAMETOOLONG;
+		memcpy(dir, path, dlen);
+		dir[dlen] = '\0';
+		ret = kern_path(dir, LOOKUP_DIRECTORY, &parent_path);
+	}
 	if (ret)
 		return (ret == -ENOENT) ? 0 : ret;
 
@@ -155,9 +141,7 @@ static int idx_unlink_abs(const char *path)
 	return ret;
 }
 
-/* ------------------------------------------------------------------ *
- * Dirty flag ("<name>.dirty" sibling; presence == rebuild pending)
- * ------------------------------------------------------------------ */
+/* Dirty flag: "<name>.dirty" sibling, present while a rebuild is pending. */
 
 static int idx_dirty_set_op(const char *data_path)
 {
@@ -233,10 +217,7 @@ int idx_store_dirty_exists(const char *data_path)
 	return 1;
 }
 
-/* ------------------------------------------------------------------ *
- * Background rebuild walk: re-create every tree entry from the
- * user.beos.<index_name> xattrs of one volume.
- * ------------------------------------------------------------------ */
+/* Background rebuild walk: re-create the tree from user.beos.<name>. */
 
 struct idx_rebuild_work {
 	struct work_struct	 work;
@@ -304,9 +285,7 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 		got = vfs_getxattr(&nop_mnt_idmap, child, wi->xattr_name,
 				   payload, sizeof(payload));
 		if (got > 4) {
-			/* Attribute payload: 4-byte le type + data (the
-			 * layout the attribute ioctl path writes); the
-			 * index stores the data part. */
+			/* Payload is a 4-byte le type then the data. */
 			struct timespec64 ts;
 			s64 now, age;
 			u8 sb, mb;
@@ -398,8 +377,7 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 	const char *slash;
 	int ret;
 
-	/* Any path on the volume supplies the vfsmount; the data directory
-	 * exists as soon as the index does. */
+	/* Any path on the volume gives the vfsmount. */
 	slash = strrchr(data_path, '/');
 	if (!slash || slash == data_path) {
 		ret = -EINVAL;
@@ -415,7 +393,6 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 	if (ret)
 		goto out;
 
-	/* The walk root is the volume's s_root, on the volume mount. */
 	walk_root.dentry = rw->vol_root->i_sb->s_root;
 	walk_root.mnt = vol_path.mnt;
 	path_get(&walk_root);
@@ -456,14 +433,14 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 out:
 	if (rootf)
 		fput(rootf);
-	/* The walk applied through the tree hooks; fold + reset the
-	 * journal and clear the dirty flag only on full success. */
+	/* Fold and clear the dirty flag only on full success. */
 	if (ret == 0) {
 		(void)idx_jnl_drain(data_path);
 		(void)idx_store_dirty_clear(data_path);
 		nexus_index_lock_mark_replayed(rw->lk);
 	}
 	nexus_index_lock_rebuild_queued_set(rw->lk, false);
+	nexus_index_rebuild_end(rw->vol_root, ret == 0);
 	iput(rw->vol_root);
 	nexus_index_lock_put(rw->lk);
 	kfree(rw);
@@ -501,14 +478,15 @@ int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
 	}
 	strscpy(rw->index_name, index_name, sizeof(rw->index_name));
 	strscpy(rw->data_path, data_path, sizeof(rw->data_path));
-	rw->lk = lk; /* transfer the ref taken above */
+	rw->lk = lk; /* ref transferred */
 	INIT_WORK(&rw->work, idx_rebuild_work_fn);
 	nexus_index_lock_rebuild_queued_set(lk, true);
 
+	nexus_index_rebuild_begin(rw->vol_root);
 	ret = queue_work(system_wq, &rw->work);
 	if (!ret) {
-		/* Already queued (cannot happen under the flag, but be
-		 * safe about the transferred refs). */
+		nexus_index_rebuild_end(rw->vol_root, true);
+		/* Already queued: drop the transferred refs. */
 		nexus_index_lock_rebuild_queued_set(lk, false);
 		iput(rw->vol_root);
 		nexus_index_lock_put(lk);

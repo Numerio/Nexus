@@ -2,42 +2,23 @@
 /*
  * Copyright (C) 2026 Dario Casalinuovo
  *
- * IDXORD01: typed ordered index core.
+ * IDXORD01: typed ordered index core, a fixed-node (4K) B+tree keyed by
+ * the typed attribute value. The whole tree lives in <name>.data.
  *
- * Pure mechanics for the ordered structure that sits on top of the index
- * <name>.data content store: a fixed-node (4K) B+tree keyed by the typed
- * attribute value, with inline-3 inode refs per key and
- * fragment records appended to the .data tail on overflow. No new file:
- * the whole tree + fragment tail live in <name>.data.
+ * Dual-compilable: the kernel build (__KERNEL__) or the userspace model
+ * build (tests/index_order_model.c) with the LE helpers below.
  *
- * This header and index_order.c are deliberately dual-compilable:
- *   - kernel build (__KERNEL__): linux/types.h, le32_to_cpu & co.
- *   - userspace model build:     stdint.h + the LE helpers below.
- * The host model test (nexus/tests/index_order_model.c) compiles the same
- * .c against a memory-backed idxo_ops and is the mechanical verification
- * of insert / lookup / duplicate-fragment / migration logic.
+ * On-disk layout, all little-endian: node 0 is struct idxo_super, nodes
+ * 1..N-1 are struct idxo_node (4096B each).
  *
- * On-disk layout (all integers little-endian):
- *
- *   file offset 0        struct idxo_super   (exactly one node, 4096B)
- *   node 1..N-1          struct idxo_node    (exactly 4096B each)
- *
- * Overflow inode refs live in dedicated fragment NODES (kind
- * IDXO_NODE_FRAG) chained by node number off the leaf entry. A
- * byte-appended tail is unsound here: the node region grows by node
- * number past any fixed tail base and would collide with
- * already-appended fragments. Fragment nodes keep the whole store
- * inside the fixed-node region, so everything is still <name>.data,
- * mmap-friendly 4K records.
+ * Overflow inode refs live in fragment nodes (IDXO_NODE_FRAG) chained off
+ * the leaf entry. A byte-appended tail would collide with the node region
+ * as it grows.
  *
  * Node data payloads:
  *   leaf entry     { le32 key_len, le32 nrefs, u8 key[key_len] (padded),
  *                    3 x idxo_ref inline, le64 frag }   entry 8-aligned
  *   internal entry { le32 key_len, u8 key[key_len] (padded), le64 child }
- *
- *   internal node: keys[i] = smallest key of subtree rooted at child[i];
- *   leftmost child lives in node.link. leaf node: node.link = right
- *   sibling (for range scans).
  */
 
 #ifndef _NEXUS_INDEX_ORDER_H
@@ -114,9 +95,7 @@ static inline void idxo_put_le64(void *p, u64 v)
 #define idxo_set_le64(p, v) (*( __le64 *)(p) = cpu_to_le64(v))
 #endif
 
-/* ------------------------------------------------------------------ *
- * Constants
- * ------------------------------------------------------------------ */
+/* Constants */
 
 #define IDXO_MAGIC		"IDXORD01"
 #define IDXO_MAGIC_LEN		8
@@ -127,9 +106,8 @@ static inline void idxo_put_le64(void *p, u64 v)
 #define IDXO_SUPER_BYTES	64u
 #define IDXO_NODE_HDR_BYTES	32u
 
-/* Be type codes (TypeConstants.h), stored in the superblock and matched
- * against the marker's user.beos.index_type xattr. 0 (B_RAW_TYPE) is
- * treated as string: raw bytes, bytewise order. */
+/* Be type codes (TypeConstants.h) matched against the marker's index_type.
+ * 0 (B_RAW_TYPE) is treated as string. */
 #define IDXO_TYPE_RAW		0x00000000u
 #define IDXO_TYPE_BOOL		0x424f4f4cu	/* 'BOOL' */
 #define IDXO_TYPE_DOUBLE	0x44424c45u	/* 'DBLE' */
@@ -144,9 +122,7 @@ static inline void idxo_put_le64(void *p, u64 v)
 #define IDXO_NODE_INTERNAL	2u
 #define IDXO_NODE_FRAG		3u
 
-/* ------------------------------------------------------------------ *
- * On-disk structures
- * ------------------------------------------------------------------ */
+/* On-disk structures */
 
 struct idxo_super {
 	u8	magic[IDXO_MAGIC_LEN];
@@ -177,13 +153,10 @@ struct idxo_ref {
 	u64	parent_ino;
 };
 
-/* Fragment node payload (node header + this):
- *   le32 nrefs; pad4; refs[nrefs] x idxo_ref
- * node.link = next fragment node in the chain (0 = end). */
+/* Fragment node payload: le32 nrefs; pad4; refs[nrefs] x idxo_ref.
+ * node.link = next fragment in the chain (0 = end). */
 
-/* ------------------------------------------------------------------ *
- * I/O abstraction (kernel file vs. model memory image)
- * ------------------------------------------------------------------ */
+/* I/O abstraction (kernel file or model memory image) */
 
 struct idxo_ops {
 	/* 0 on full success, negative errno otherwise. */
@@ -201,9 +174,7 @@ struct idxo_tree {
 	struct idxo_super super;	/* cached image, kept in sync */
 };
 
-/* ------------------------------------------------------------------ *
- * Key codec
- * ------------------------------------------------------------------ */
+/* Key codec */
 
 int  idxo_key_is_stringy(u32 type);
 int  idxo_key_from_value(u32 type, const u8 *val, u32 val_len,
@@ -214,18 +185,14 @@ int  idxo_key_compare(u32 type, const u8 *a, u32 a_len,
 		      const u8 *b, u32 b_len);
 
 /* Literal prefix of a glob pattern (bytes before the first '*' or '?').
- * Returns the prefix length; if the pattern has no metachars, returns
- * s_len and *has_glob = 0. */
+ * Returns its length, or s_len with *has_glob = 0 when there is none. */
 u32  idxo_glob_prefix(const char *s, u32 s_len, int *has_glob);
 
-/* Exclusive upper bound for strings starting with `prefix`: the prefix
- * with its last non-0xFF byte incremented. -ERANGE when the prefix is
- * all 0xFF (unbounded; callers then scan without an upper bound). */
+/* Exclusive upper bound for strings starting with `prefix`: the last
+ * non-0xFF byte incremented. -ERANGE when it is all 0xFF (unbounded). */
 int  idxo_glob_upper(const char *prefix, u32 plen, u8 *out, u32 *out_len);
 
-/* ------------------------------------------------------------------ *
- * Tree mechanics
- * ------------------------------------------------------------------ */
+/* Tree mechanics */
 
 typedef int (*idxo_emit_fn)(const u8 *key, u32 key_len,
 			    u64 node_ino, u64 parent_ino, void *ctx);
@@ -253,12 +220,9 @@ int idxo_lookup_range(struct idxo_tree *t,
 /* Every membership in key order (build in-memory maps, migration). */
 int idxo_for_each_entry(struct idxo_tree *t, idxo_entry_fn fn, void *ctx);
 
-/* Rebuild from a legacy linear record stream (struct idx_rec:
- * le64 node_ino, le64 parent_ino, le32 value_len, le32 flags, value[]
- * 8-padded; value_len == 0 marks an invalidated record). Reads up to
- * old_size bytes from offset 0, formats the tree fresh with `type`, and
- * re-inserts every live record. Records whose value does not encode for
- * `type` are skipped. */
+/* Rebuild from a legacy linear record stream (struct idx_rec), reading
+ * old_size bytes and formatting the tree fresh with `type`. Records whose
+ * value does not encode for `type` are skipped. */
 int idxo_migrate_records(struct idxo_tree *t, u32 type,
 			 const u8 *old, u64 old_size);
 

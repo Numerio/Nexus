@@ -92,6 +92,13 @@ static int check_index_caps(struct inode *inode, bool need_write)
 	return nexus_check_caps(inode, NX_FS_HAS_QUERY, need_write);
 }
 
+static bool str_has_suffix(const char *s, const char *suf)
+{
+	size_t sl = strlen(s), fl = strlen(suf);
+
+	return sl > fl && strcmp(s + sl - fl, suf) == 0;
+}
+
 static int validate_index_name(const char name[256])
 {
 	size_t len = strnlen(name, 256);
@@ -546,10 +553,9 @@ static int idx_find_marker(const char *uuid, const char *name,
 
 static struct file *idx_open_dir(const char *dir);
 
-/* Index data is kept once per volume and attribute under data/, however
- * many users hold a marker for it: data/<name> carries the index type and
- * data/<name>.data the ordered store with its .jnl/.dirty siblings. The
- * entry exists while at least one marker with that name does. */
+/* Index data is kept once per volume and attribute under data/:
+ * data/<name> holds the index type and data/<name>.data the ordered store.
+ * The entry exists while at least one marker with that name does. */
 #define IDX_DATA_SUFFIX ".data"
 #define IDX_VALUE_MAX   1024
 
@@ -1106,25 +1112,11 @@ out_fput:
 }
 
 
-/* =====================================================================
- * Index content storage: the ordered layer over the marker file
+/* Index content storage: the ordered layer over the marker file.
  *
- * The marker file keeps the index_type / index_flags xattrs and the
- * content lives in the sibling <name>.data file: an IDXORD01 typed
- * ordered store (see index_order.h), 4K B+tree nodes keyed by the
- * typed value, inline-3 inode refs per key, overflow refs in fragment
- * nodes. A .data file still carrying a legacy linear record stream is
- * migrated in place on first open-for-update (idxo_migrate_records).
- *
- * Locking: one rw_semaphore per index (the idx_content_lock), taken
- * here: down_write for update/remove/enum (enum may migrate),
- * down_read for size. No inode_lock is held across user copies; this
- * file never copy_to_user at all.
- *
- * Update path: an in-memory ino -> key map (per index, built by one
- * tree walk on first use per mount) makes "old value out, new value in"
- * O(log n) instead of a full linear scan per attr write.
- * ===================================================================== */
+ * Content lives in <name>.data (see index_order.h) under one rw_semaphore
+ * per index, with no inode_lock held across user copies. An in-memory
+ * ino -> key map keeps "old value out, new value in" O(log n). */
 
 struct idxo_ino_ent {
 	struct hlist_node	node;
@@ -1140,8 +1132,7 @@ struct idx_content_lock {
 	char			path[IDX_PATH_MAX];
 	struct rw_semaphore	rwsem;
 	int			refcount;
-	/* ino -> last indexed key; valid once ino_map_valid is set (first
-	 * update/remove after mount walks the tree once). */
+	/* ino -> last indexed key, valid once the first update walks the tree. */
 	struct hlist_head	ino_map[64];
 	bool			ino_map_valid;
 	bool			replayed;	/* journal handled for this boot */
@@ -1237,9 +1228,7 @@ static bool idx_type_compatible(u32 idx_type, u32 value_type)
 	return idx_type == value_type;
 }
 
-/* ------------------------------------------------------------------ *
- * kernel-backed idxo_ops on the .data file
- * ------------------------------------------------------------------ */
+/* Kernel-backed idxo_ops on the .data file */
 
 static int idx_kread(void *ctx, u64 off, void *buf, u32 len)
 {
@@ -1287,11 +1276,9 @@ static void idx_kfree(void *ptr)
 	kvfree(ptr);
 }
 
-/* Open the .data file and load the tree. migrate=true converts a
- * legacy linear record stream in place. expected_type is the marker's
- * index_type: an IDXORD01 image of a different type is refused with
- * -EINVAL (stale store after an index remove/create cycle; the query
- * path falls back to the scan, the attr path skips the update). */
+/* Open the .data file and load the tree. migrate=true converts a legacy
+ * record stream in place. An image of a type other than expected_type is
+ * refused with -EINVAL: callers fall back to the scan or skip. */
 static int idx_tree_open(const char *data_path, bool migrate,
 			 u32 expected_type, struct idxo_tree *tree,
 			 struct idxo_ops *ops, struct file **filep)
@@ -1361,9 +1348,7 @@ fail:
 	return 0;
 }
 
-/* ------------------------------------------------------------------ *
- * in-memory ino -> key map (update path)
- * ------------------------------------------------------------------ */
+/* In-memory ino -> key map (update path) */
 
 static struct idxo_ino_ent *idx_map_lookup(struct idx_content_lock *lk, u64 ino)
 {
@@ -1419,14 +1404,11 @@ static int idx_map_build_cb(u32 type, const u8 *key, u32 key_len,
 
 	(void)type;
 	(void)parent_ino;
-	/* Duplicate inos inside one key cannot happen (insert dedups);
-	 * duplicate keys for one ino (should not happen either) keep the
-	 * first-seen key, which is good enough for the update path. */
+	/* A second key for one ino keeps the first seen. */
 	if (idx_map_lookup(mb->lk, node_ino))
 		return 0;
-	/* Buckets are not persisted in the tree (key + refs only); they
-	 * are valid from live updates / journal replay until the map is
-	 * rebuilt from the tree. */
+	/* Buckets are not persisted in the tree. They are valid from live
+	 * updates and replay. */
 	return idx_map_set(mb->lk, node_ino, key, key_len, 0, 0, false);
 }
 
@@ -1444,10 +1426,7 @@ static int idx_map_build(struct idx_content_lock *lk, struct idxo_tree *tree)
 	return 0;
 }
 
-/* ------------------------------------------------------------------ *
- * Journal hook points: append before apply, replay on
- * first touch, idle/cap drain, rebuild on corruption
- * ------------------------------------------------------------------ */
+/* Journal hooks: append before apply, replay on first touch */
 
 static void idx_buckets_for_inode(struct inode *inode, u8 *sb, u8 *mb)
 {
@@ -1511,16 +1490,27 @@ static int idx_ensure_data_path_locked(const char *data_path)
 	return ret;
 }
 
-/* Tree apply core; caller holds lk->rwsem for write and has validated
- * the key.  The two bucket bytes land in the ino map (the tree image
- * is key + refs only; buckets are not persisted). */
-static int idx_apply_put_locked(struct idx_content_lock *lk, u32 idx_type,
+struct idx_tree_scratch {
+	struct idxo_tree	tree;
+	struct idxo_ops		ops;
+};
+
+struct idx_enum_scratch {
+	struct idxo_tree	tree;
+	struct idxo_ops		ops;
+	u8			key[IDXO_KEY_MAX + 1];
+	u8			upper[IDXO_KEY_MAX];
+	char			marker_path[IDX_PATH_MAX];
+	char			data_path[IDX_PATH_MAX];
+};
+
+/* Tree apply core. Caller holds lk->rwsem for write and has validated the
+ * key. Buckets land in the ino map only. */
+static int idx_apply_put_locked_body(struct idx_content_lock *lk, u32 idx_type,
 				const u8 *key, u32 key_len,
 				u64 node_ino, u64 parent_ino,
-				u8 sb, u8 mb, bool buckets)
+				u8 sb, u8 mb, bool buckets, struct idx_tree_scratch *s)
 {
-	struct idxo_tree tree;
-	struct idxo_ops ops;
 	struct file *dataf = NULL;
 	int ret;
 
@@ -1528,12 +1518,12 @@ static int idx_apply_put_locked(struct idx_content_lock *lk, u32 idx_type,
 	if (ret)
 		return ret;
 
-	ret = idx_tree_open(lk->path, true, idx_type, &tree, &ops, &dataf);
+	ret = idx_tree_open(lk->path, true, idx_type, &s->tree, &s->ops, &dataf);
 	if (ret)
 		return ret;
 
 	if (!lk->ino_map_valid) {
-		ret = idx_map_build(lk, &tree);
+		ret = idx_map_build(lk, &s->tree);
 		if (ret)
 			goto out;
 	}
@@ -1544,14 +1534,12 @@ static int idx_apply_put_locked(struct idx_content_lock *lk, u32 idx_type,
 			&& memcmp(ent->key, key, key_len) == 0;
 
 		if (ent && !same_key) {
-			/* Old value out. */
-			idxo_remove(&tree, ent->key, ent->klen, node_ino);
+			idxo_remove(&s->tree, ent->key, ent->klen, node_ino);
 			idx_map_del(lk, node_ino);
 			ent = NULL;
 		}
-		/* New value in (idxo_insert dedups memberships and
-		 * refreshes parent_ino in place). */
-		ret = idxo_insert(&tree, key, key_len, node_ino, parent_ino);
+		/* idxo_insert dedups memberships and refreshes parent_ino. */
+		ret = idxo_insert(&s->tree, key, key_len, node_ino, parent_ino);
 		if (ret == 0) {
 			ret = idx_map_set(lk, node_ino, key, key_len,
 					  sb, mb, buckets);
@@ -1564,22 +1552,34 @@ out:
 	return ret;
 }
 
-static int idx_apply_remove_locked(struct idx_content_lock *lk,
-				   u32 idx_type, u64 node_ino)
+static int idx_apply_put_locked(struct idx_content_lock *lk, u32 idx_type,
+				const u8 *key, u32 key_len,
+				u64 node_ino, u64 parent_ino,
+				u8 sb, u8 mb, bool buckets)
 {
-	struct idxo_tree tree;
-	struct idxo_ops ops;
+	struct idx_tree_scratch *s = kzalloc(sizeof(*s), GFP_KERNEL);
+	int ret;
+
+	if (!s)
+		return -ENOMEM;
+	ret = idx_apply_put_locked_body(lk, idx_type, key, key_len, node_ino, parent_ino, sb, mb, buckets, s);
+	kfree(s);
+	return ret;
+}
+
+static int idx_apply_remove_locked_body(struct idx_content_lock *lk,
+				   u32 idx_type, u64 node_ino, struct idx_tree_scratch *s)
+{
 	struct file *dataf = NULL;
 	int ret;
 
-	ret = idx_tree_open(lk->path, true, idx_type, &tree, &ops, &dataf);
+	ret = idx_tree_open(lk->path, true, idx_type, &s->tree, &s->ops, &dataf);
 	if (ret) {
-		/* Missing content file is not an error. */
 		return (ret == -ENOENT) ? 0 : ret;
 	}
 
 	if (!lk->ino_map_valid) {
-		ret = idx_map_build(lk, &tree);
+		ret = idx_map_build(lk, &s->tree);
 		if (ret)
 			goto out;
 	}
@@ -1588,7 +1588,7 @@ static int idx_apply_remove_locked(struct idx_content_lock *lk,
 		struct idxo_ino_ent *ent = idx_map_lookup(lk, node_ino);
 
 		if (ent) {
-			ret = idxo_remove(&tree, ent->key, ent->klen, node_ino);
+			ret = idxo_remove(&s->tree, ent->key, ent->klen, node_ino);
 			if (ret == -ENOENT)
 				ret = 0; /* already gone */
 			idx_map_del(lk, node_ino);
@@ -1598,6 +1598,19 @@ static int idx_apply_remove_locked(struct idx_content_lock *lk,
 	}
 out:
 	fput(dataf);
+	return ret;
+}
+
+static int idx_apply_remove_locked(struct idx_content_lock *lk,
+				   u32 idx_type, u64 node_ino)
+{
+	struct idx_tree_scratch *s = kzalloc(sizeof(*s), GFP_KERNEL);
+	int ret;
+
+	if (!s)
+		return -ENOMEM;
+	ret = idx_apply_remove_locked_body(lk, idx_type, node_ino, s);
+	kfree(s);
 	return ret;
 }
 
@@ -1631,9 +1644,8 @@ static int idx_replay_remove(void *ctx, u64 node_ino)
 	return idx_apply_remove_locked(rc->lk, rc->idx_type, node_ino);
 }
 
-/* Replay the leftover journal into the tree; caller holds the write
- * lock.  Failure marks the index dirty and queues the background
- * rebuild (policy: never block the caller). */
+/* Replay the leftover journal into the tree, caller holds the write lock.
+ * Failure marks the index dirty and queues a rebuild. */
 static void idx_ensure_replayed_locked(struct idx_content_lock *lk,
 				       struct inode *any_inode,
 				       const char *index_name,
@@ -1661,9 +1673,7 @@ static void idx_ensure_replayed_locked(struct idx_content_lock *lk,
 	}
 }
 
-/* ------------------------------------------------------------------ *
- * content API (attr hook + query path + stat)
- * ------------------------------------------------------------------ */
+/* Content API: attr hook, query path, stat */
 
 static int __nexus_index_content_update(struct inode *inode, const char *index_name,
 			       u64 node_ino, u64 parent_ino,
@@ -1707,9 +1717,7 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 	if (ret)
 		return ret;
 
-	/* Typed insert: reject values whose type differs from the
-	 * marker's index_type (-EINVAL: same error family as the shipped
-	 * index ops). */
+	/* Reject values whose type differs from the marker's index_type. */
 	if (!idx_type_compatible(idx_type, value_type))
 		return -EINVAL;
 
@@ -1731,13 +1739,10 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 
 	idx_ensure_replayed_locked(lk, inode, index_name, idx_type);
 
-	/* Piggyback the two bucket columns; the file has at least this
-	 * one user-attr indexed, which is the precondition. */
+	/* Piggyback the two bucket columns. */
 	idx_buckets_for_inode(inode, &sb, &mb);
 
-	/* Journal first (cheap append), then apply. A failed journal
-	 * append is best-effort non-fatal: the index trades durability
-	 * for availability, matching the best-effort index contract. */
+	/* Journal first, then apply. A failed append is not fatal. */
 	{
 		int jret = idx_jnl_append(data_path, IDX_JNL_OP_PUT,
 					   IDX_REC_F_BUCKETS, node_ino,
@@ -1826,9 +1831,8 @@ out_unlock:
 	return ret;
 }
 
-/* Non-journaled tree applies for the background rebuild walk:
- * the walk is itself replaying authoritative xattrs, so its entries
- * must not be journaled again. */
+/* Non-journaled tree applies for the rebuild walk, which replays
+ * authoritative xattrs. */
 static int __nexus_index_tree_apply_put(struct inode *inode, const char *index_name,
 			       u64 node_ino, u64 parent_ino,
 			       const void *value, u32 value_len,
@@ -1984,9 +1988,7 @@ static u64 __nexus_index_content_size(struct inode *volume_root, const char *ind
 
 	down_read(&lk->rwsem);
 
-	/* Selectivity signal: the .data file size
-	 * (tree nodes + fragment nodes). No migration on the read path;
-	 * a legacy file's size is still an honest workload proxy. */
+	/* Selectivity signal: the .data size. No migration on the read path. */
 	{
 		struct path p;
 
@@ -2030,37 +2032,343 @@ static int __nexus_index_probe(struct inode *volume_root, const char *index_name
 	return idx_read_entry_type(marker_path, type_out);
 }
 
-struct idx_enum_bridge {
-	int		(*emit)(u64 parent_ino, u64 node_ino, void *ctx);
-	void		*ctx;
+/* Collect (parent, node) pairs under the index rwsem and resolve after it
+ * drops, so the emit callback cannot ABBA with the rebuild walk. */
+struct idx_enum_collect {
+	u64		*parents;
+	u64		*nodes;
+	size_t		n;
+	size_t		cap;
 };
 
 static int idx_enum_bridge_emit(const u8 *key, u32 key_len,
 				u64 node_ino, u64 parent_ino, void *ctx)
 {
-	struct idx_enum_bridge *b = ctx;
+	struct idx_enum_collect *c = ctx;
 
 	(void)key;
 	(void)key_len;
-	return b->emit(parent_ino, node_ino, b->ctx);
+
+	if (c->n == c->cap) {
+		size_t newcap = c->cap ? c->cap * 2 : 256;
+		u64 *pp, *np;
+
+		pp = krealloc(c->parents, newcap * sizeof(*pp),
+			      GFP_KERNEL_ACCOUNT);
+		if (!pp)
+			return -ENOMEM;
+		c->parents = pp;
+		np = krealloc(c->nodes, newcap * sizeof(*np),
+			      GFP_KERNEL_ACCOUNT);
+		if (!np)
+			return -ENOMEM;
+		c->nodes = np;
+		c->cap = newcap;
+	}
+	c->parents[c->n] = parent_ino;
+	c->nodes[c->n] = node_ino;
+	c->n++;
+	return 0;
 }
 
-static int __nexus_index_enum(struct inode *volume_root, const char *index_name,
+/* Dirty state is per volume, as a generation pair: a foreign mutation
+ * bumps dirty_gen, a clean rebuild batch that started at G sets
+ * clean_gen = G. A state exists only while its volume is dirty or
+ * rebuilding. */
+struct idx_vol_state {
+	struct list_head	list;
+	struct super_block	*sb;
+	int			dirty_gen;
+	int			clean_gen;
+	int			batch_gen;
+	int			inflight;
+	bool			failed;
+};
+
+static LIST_HEAD(idx_vol_states);
+static DEFINE_SPINLOCK(idx_vol_lock);
+
+struct idx_kick {
+	struct list_head	list;
+	struct inode		*vol;	/* s_root, igrab'd */
+};
+
+static LIST_HEAD(idx_kicks);
+static DEFINE_SPINLOCK(idx_kicks_lock);
+static void idx_dirty_work_fn(struct work_struct *work);
+static DECLARE_WORK(idx_dirty_work, idx_dirty_work_fn);
+
+/* Caller holds idx_vol_lock. */
+static struct idx_vol_state *idx_vol_find(struct super_block *sb)
+{
+	struct idx_vol_state *vs;
+
+	list_for_each_entry(vs, &idx_vol_states, list)
+		if (vs->sb == sb)
+			return vs;
+	return NULL;
+}
+
+/* One pending kick per volume; callable from atomic context. */
+static void idx_dirty_kick(struct inode *inode)
+{
+	struct idx_kick *k, *it;
+	struct inode *vol;
+	unsigned long flags;
+
+	if (!inode || !inode->i_sb || !inode->i_sb->s_root)
+		return;
+	vol = inode->i_sb->s_root->d_inode;
+
+	spin_lock_irqsave(&idx_kicks_lock, flags);
+	list_for_each_entry(it, &idx_kicks, list) {
+		if (it->vol->i_sb == vol->i_sb) {
+			spin_unlock_irqrestore(&idx_kicks_lock, flags);
+			return;
+		}
+	}
+	spin_unlock_irqrestore(&idx_kicks_lock, flags);
+
+	k = kmalloc(sizeof(*k), GFP_ATOMIC);
+	if (!k)
+		return;
+	k->vol = igrab(vol);
+	if (!k->vol) {
+		kfree(k);
+		return;
+	}
+
+	spin_lock_irqsave(&idx_kicks_lock, flags);
+	list_for_each_entry(it, &idx_kicks, list) {
+		if (it->vol->i_sb == vol->i_sb) {
+			spin_unlock_irqrestore(&idx_kicks_lock, flags);
+			iput(k->vol);
+			kfree(k);
+			return;
+		}
+	}
+	list_add_tail(&k->list, &idx_kicks);
+	spin_unlock_irqrestore(&idx_kicks_lock, flags);
+	queue_work(system_wq, &idx_dirty_work);
+}
+
+/* Find or create the state. Caller holds idx_vol_lock. NULL on allocation
+ * failure. */
+static struct idx_vol_state *idx_vol_get(struct super_block *sb)
+{
+	struct idx_vol_state *vs = idx_vol_find(sb);
+
+	if (vs)
+		return vs;
+	vs = kzalloc(sizeof(*vs), GFP_ATOMIC);
+	if (!vs)
+		return NULL;
+	vs->sb = sb;
+	list_add(&vs->list, &idx_vol_states);
+	return vs;
+}
+
+void nexus_index_mark_dirty(struct inode *inode)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+
+	if (!inode || !inode->i_sb)
+		return;
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	vs = idx_vol_get(inode->i_sb);
+	if (vs)
+		vs->dirty_gen++;
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	/* No state: the volume cannot be tracked, but the kick still repairs it. */
+	idx_dirty_kick(inode);
+}
+
+bool nexus_index_is_dirty(struct inode *inode)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+	bool dirty = false;
+
+	if (!inode || !inode->i_sb)
+		return false;
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	vs = idx_vol_find(inode->i_sb);
+	if (vs)
+		dirty = vs->dirty_gen != vs->clean_gen;
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	return dirty;
+}
+
+/* No rebuild in flight and none failed: the batch generation is clean. */
+static void idx_dirty_settle(struct inode *vol)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+	bool dirty = false;
+
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	vs = idx_vol_find(vol->i_sb);
+	if (!vs || vs->inflight != 0 || vs->failed) {
+		spin_unlock_irqrestore(&idx_vol_lock, flags);
+		return;
+	}
+	if (vs->batch_gen - vs->clean_gen > 0)
+		vs->clean_gen = vs->batch_gen;
+	dirty = vs->dirty_gen != vs->clean_gen;
+	if (!dirty) {
+		list_del(&vs->list);
+		kfree(vs);
+	}
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	if (dirty)
+		idx_dirty_kick(vol);
+}
+
+void nexus_index_rebuild_begin(struct inode *vol)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	vs = idx_vol_get(vol->i_sb);
+	if (vs)
+		vs->inflight++;
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+}
+
+void nexus_index_rebuild_end(struct inode *vol, bool ok)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	vs = idx_vol_find(vol->i_sb);
+	if (vs) {
+		if (!ok)
+			vs->failed = true;
+		if (vs->inflight > 0)
+			vs->inflight--;
+	}
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	idx_dirty_settle(vol);
+}
+
+struct idx_rebuild_all {
+	struct dir_context	ctx;
+	struct inode		*vol;
+	const char		*uuid;
+	unsigned int		queued;
+};
+
+static bool idx_rebuild_all_actor(struct dir_context *ctx, const char *dname,
+				  int namlen, loff_t off, u64 ino,
+				  unsigned int type)
+{
+	struct idx_rebuild_all *ra =
+		container_of(ctx, struct idx_rebuild_all, ctx);
+	char name[256];
+	char data[IDX_PATH_MAX];
+
+	if (type != DT_REG || namlen <= 0 || namlen >= (int)sizeof(name))
+		return true;
+	memcpy(name, dname, namlen);
+	name[namlen] = '\0';
+	if (str_has_suffix(name, IDX_DATA_SUFFIX)
+	    || str_has_suffix(name, ".jnl")
+	    || str_has_suffix(name, ".dirty"))
+		return true;
+	if (idx_build_data_path(ra->uuid, name, data, sizeof(data)))
+		return true;
+	if (idx_store_rebuild_queue(ra->vol, name, data) == 0)
+		ra->queued++;
+	return true;
+}
+
+static void idx_rebuild_volume(struct inode *vol)
+{
+	struct idx_rebuild_all *ra;
+	char *uuid, *dir;
+	struct file *f;
+	const struct cred *old;
+	struct cred *c;
+
+	ra = kzalloc(sizeof(*ra), GFP_KERNEL);
+	uuid = kmalloc(UUID_STR_LEN, GFP_KERNEL);
+	dir = kmalloc(IDX_PATH_MAX, GFP_KERNEL);
+	if (!ra || !uuid || !dir)
+		goto out;
+	if (nexus_uuid_for_inode(vol, uuid))
+		goto out;
+	if (build_data_dir_path(uuid, dir, IDX_PATH_MAX))
+		goto out;
+
+	{
+		struct idx_vol_state *vs;
+		unsigned long flags;
+
+		spin_lock_irqsave(&idx_vol_lock, flags);
+		vs = idx_vol_get(vol->i_sb);
+		if (vs) {
+			vs->batch_gen = vs->dirty_gen;
+			vs->failed = false;
+		}
+		spin_unlock_irqrestore(&idx_vol_lock, flags);
+	}
+
+	c = idx_store_creds(&old);
+	if (!c)
+		goto out;
+	ra->ctx.actor = idx_rebuild_all_actor;
+	ra->vol = vol;
+	ra->uuid = uuid;
+	f = idx_open_dir(dir);
+	if (!IS_ERR_OR_NULL(f)) {
+		(void)iterate_dir(f, &ra->ctx);
+		fput(f);
+	}
+	idx_store_creds_put(c, old);
+
+	/* No index on the volume: nothing to rebuild, the batch is clean. */
+	if (ra->queued == 0)
+		idx_dirty_settle(vol);
+out:
+	kfree(dir);
+	kfree(uuid);
+	kfree(ra);
+}
+
+static void idx_dirty_work_fn(struct work_struct *work)
+{
+	for (;;) {
+		struct idx_kick *k;
+		unsigned long flags;
+
+		spin_lock_irqsave(&idx_kicks_lock, flags);
+		k = list_first_entry_or_null(&idx_kicks, struct idx_kick, list);
+		if (k)
+			list_del(&k->list);
+		spin_unlock_irqrestore(&idx_kicks_lock, flags);
+		if (!k)
+			break;
+		idx_rebuild_volume(k->vol);
+		iput(k->vol);
+		kfree(k);
+	}
+}
+
+static int __nexus_index_enum_body(struct inode *volume_root, const char *index_name,
 		     const char *value, size_t value_len, bool is_glob,
 		     int (*emit)(u64 parent_ino, u64 node_ino, void *ctx),
-		     void *ctx)
+		     void *ctx, const struct cred *caller, struct idx_enum_scratch *s)
 {
 	char uuid[UUID_STR_LEN];
-	char marker_path[IDX_PATH_MAX];
-	char data_path[IDX_PATH_MAX];
 	struct idx_content_lock *lk = NULL;
-	struct idxo_tree tree;
-	struct idxo_ops ops;
 	struct file *dataf = NULL;
-	struct idx_enum_bridge bridge;
-	u8 key[IDXO_KEY_MAX + 1];
+	struct idx_enum_collect collect = { 0 };
 	u32 key_len = 0;
 	u32 idx_type = IDXO_TYPE_STRING;
+	size_t i;
 	int ret;
 
 	if (!volume_root || !index_name || !value || !emit)
@@ -2072,71 +2380,68 @@ static int __nexus_index_enum(struct inode *volume_root, const char *index_name,
 	if (ret)
 		return (ret == -ENODATA) ? -EOPNOTSUPP : ret;
 
-	ret = idx_build_entry_path(uuid, index_name, marker_path,
-				    sizeof(marker_path));
+	ret = idx_build_entry_path(uuid, index_name, s->marker_path,
+				    sizeof(s->marker_path));
 	if (ret)
 		return ret;
-	ret = idx_read_entry_type(marker_path, &idx_type);
+	ret = idx_read_entry_type(s->marker_path, &idx_type);
 	if (ret)
 		return ret;
 
 	if (is_glob && !idxo_key_is_stringy(idx_type))
 		return -EINVAL;
 
-	ret = idx_build_data_path(uuid, index_name, data_path,
-				  sizeof(data_path));
+	ret = idx_build_data_path(uuid, index_name, s->data_path,
+				  sizeof(s->data_path));
 	if (ret)
 		return ret;
 
-	lk = idx_content_lock_get(data_path);
+	lk = idx_content_lock_get(s->data_path);
 	if (!lk)
 		return -ENOMEM;
 
 	/* down_write: opening may migrate a legacy .data image. */
 	down_write(&lk->rwsem);
 
-	ret = idx_tree_open(data_path, true, idx_type, &tree, &ops, &dataf);
+	ret = idx_tree_open(s->data_path, true, idx_type, &s->tree, &s->ops, &dataf);
 	if (ret)
 		goto out_unlock;
 
-	bridge.emit = emit;
-	bridge.ctx = ctx;
-
 	if (!is_glob) {
 		ret = idxo_key_from_string(idx_type, value, (u32)value_len,
-					   key, &key_len);
+					   s->key, &key_len);
 		if (ret)
 			goto out_fput;
-		ret = idxo_lookup_exact(&tree, key, key_len,
-					idx_enum_bridge_emit, &bridge);
+		ret = idxo_lookup_exact(&s->tree, s->key, key_len,
+					idx_enum_bridge_emit, &collect);
 	} else {
 		int has_glob = 0;
 		u32 plen = idxo_glob_prefix(value, (u32)value_len, &has_glob);
-		u8 upper[IDXO_KEY_MAX];
 		u32 upper_len = 0;
 		int uret;
 
 		if (plen == 0) {
-			/* No literal prefix: cannot bound; caller falls
-			 * back to the scan path. */
+			/* No literal prefix to bound the range: the caller scans. */
 			ret = -EOPNOTSUPP;
 			goto out_fput;
 		}
-		memcpy(key, value, plen);
+		memcpy(s->key, value, plen);
 		key_len = plen;
-		uret = idxo_glob_upper(value, plen, upper, &upper_len);
+		uret = idxo_glob_upper(value, plen, s->upper, &upper_len);
 		if (uret == -ERANGE) {
 			/* All-0xFF prefix: unbounded above. */
-			ret = idxo_lookup_range(&tree, key, key_len,
+			ret = idxo_lookup_range(&s->tree, s->key, key_len,
 						NULL, 0,
-						idx_enum_bridge_emit, &bridge);
+						idx_enum_bridge_emit,
+						&collect);
 		} else if (uret) {
 			ret = uret;
 			goto out_fput;
 		} else {
-			ret = idxo_lookup_range(&tree, key, key_len,
-						upper, upper_len,
-						idx_enum_bridge_emit, &bridge);
+			ret = idxo_lookup_range(&s->tree, s->key, key_len,
+						s->upper, upper_len,
+						idx_enum_bridge_emit,
+						&collect);
 		}
 	}
 
@@ -2145,6 +2450,40 @@ out_fput:
 out_unlock:
 	up_write(&lk->rwsem);
 	idx_content_lock_put(lk);
+	if (ret != 0)
+		goto out_free;
+
+	/* Resolve outside the index rwsem: the emit callback may iterate
+	 * directories. */
+	{
+		const struct cred *sv = override_creds(caller);
+
+		for (i = 0; i < collect.n; i++) {
+			ret = emit(collect.parents[i], collect.nodes[i], ctx);
+			if (ret != 0)
+				break;
+		}
+		revert_creds(sv);
+	}
+
+out_free:
+	kfree(collect.parents);
+	kfree(collect.nodes);
+	return ret;
+}
+
+static int __nexus_index_enum(struct inode *volume_root, const char *index_name,
+		     const char *value, size_t value_len, bool is_glob,
+		     int (*emit)(u64 parent_ino, u64 node_ino, void *ctx),
+		     void *ctx, const struct cred *caller)
+{
+	struct idx_enum_scratch *s = kzalloc(sizeof(*s), GFP_KERNEL);
+	int ret;
+
+	if (!s)
+		return -ENOMEM;
+	ret = __nexus_index_enum_body(volume_root, index_name, value, value_len, is_glob, emit, ctx, caller, s);
+	kfree(s);
 	return ret;
 }
 
@@ -2319,7 +2658,7 @@ int nexus_index_enum(struct inode *volume_root, const char *index_name,
 	if (!c)
 		return -ENOMEM;
 	ret = __nexus_index_enum(volume_root, index_name, value, value_len,
-				 is_glob, emit, ctx);
+				 is_glob, emit, ctx, old);
 	idx_store_creds_put(c, old);
 	return ret;
 }
@@ -2342,9 +2681,18 @@ int nexus_index_init(void)
 
 void nexus_index_exit(void)
 {
-	/* Module exit has exclusive access (drain_all, with the
-	 * sleep-in-atomic fix): pop each lock under the spinlock,
-	 * drain (sleepable I/O) outside it. */
+	cancel_work_sync(&idx_dirty_work);
+	for (;;) {
+		struct idx_kick *k = list_first_entry_or_null(&idx_kicks,
+						struct idx_kick, list);
+
+		if (!k)
+			break;
+		list_del(&k->list);
+		iput(k->vol);
+		kfree(k);
+	}
+	/* Module exit: pop each lock under the spinlock, drain outside it. */
 	for (;;) {
 		struct idx_content_lock *lk;
 		unsigned long flags;

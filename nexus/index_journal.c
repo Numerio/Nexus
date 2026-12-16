@@ -2,25 +2,11 @@
 /*
  * Copyright (C) 2026 Dario Casalinuovo
  *
- * index_journal.c: BEJNL001 write-ahead journal for the nexus index
- * .data store; replay targets the IDXORD01 tree through the apply
- * hook points.
+ * index_journal.c: BEJNL001 write-ahead journal for the index .data store.
  *
- * Per mutation: append a small fixed entry (op, record ref, checksum,
- * value + bucket bytes) to "<name>.jnl", then apply to the base
- * structure.  On clean drain (idle content lock, module exit) or when
- * the journal reaches the 1-4 MB cap, the journal folds into the base
- * structure: the applies are already in it, so folding fsyncs .data
- * and resets the log.  Replay on first touch per boot is idempotent:
- * PUT re-inserts (the tree dedups memberships), REMOVE re-removes.
- *
- * Failure policy (never blocks the caller):
- *   - incomplete trailing entry bytes  -> torn tail: truncate it away,
- *     the append never completed so the apply never ran;
- *   - complete entry with a bad CRC    -> corruption: -EUCLEAN,
- *     caller marks the index dirty and schedules a background rebuild;
- *   - journal larger than the cap      -> -EUCLEAN, same fallback;
- *   - journal header invalid           -> -EUCLEAN, same fallback.
+ * Corruption, a bad header or an over-cap journal returns -EUCLEAN so the
+ * caller marks the index dirty and rebuilds. A torn tail is truncated,
+ * its append never completed so its apply never ran.
  */
 
 #include <linux/kernel.h>
@@ -37,6 +23,7 @@
 #include "index_journal.h"
 #include "index_journal_fmt.h"
 #include "nexus.h"
+#include "nexus_vfs_compat.h"
 
 #define jnl_err(fmt, ...)  pr_err("nexus_jnl: ERROR: " fmt, ##__VA_ARGS__)
 #define jnl_warn(fmt, ...) pr_warn("nexus_jnl: WARN: "  fmt, ##__VA_ARGS__)
@@ -155,13 +142,7 @@ static int jnl_ensure(const char *jnl_path)
 		dput(d);
 		ret = 0;
 	} else {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-		ret = vfs_create(&nop_mnt_idmap, d_inode(parent_path.dentry),
-				 d, 0644, NULL);
-#else
-		ret = vfs_create(&nop_mnt_idmap, d_inode(parent_path.dentry),
-				 d, 0644, false);
-#endif
+		ret = nexus_vfs_create(d_inode(parent_path.dentry), d, 0600);
 		dput(d);
 	}
 	inode_unlock(d_inode(parent_path.dentry));
@@ -224,8 +205,7 @@ int idx_jnl_append(const char *data_path, u8 op, u8 rec_flags,
 	if (ret)
 		return ret;
 
-	/* Entry payload: user value, then the two bucket bytes when the
-	 * record carries them (Convention A / idx_jnl_ent payload). */
+	/* Payload: the user value, then the two bucket bytes when present. */
 	payload_len = value_len;
 	if (value_len && value)
 		memcpy(payload, value, value_len);
@@ -280,8 +260,7 @@ int idx_jnl_append(const char *data_path, u8 op, u8 rec_flags,
 		ret = idx_jnl_drain(data_path);
 		if (ret)
 			goto out;
-		/* Drain rewrote the header through its own fd; re-read
-		 * it through ours (same inode). */
+		/* Re-read the header, drain rewrote it through its own fd. */
 		size = IDX_JNL_HDR_SIZE;
 		pos = 0;
 		nw = kernel_read(jf, &hdr, sizeof(hdr), &pos);
@@ -296,7 +275,6 @@ int idx_jnl_append(const char *data_path, u8 op, u8 rec_flags,
 	}
 
 	memset(&ent, 0, sizeof(ent));
-	/* Ordering token: byte offset of the entry past the header. */
 	ent.seq = cpu_to_le32((__u32)(size - IDX_JNL_HDR_SIZE));
 	ent.op = op;
 	ent.rec_flags = rec_flags;
@@ -319,8 +297,7 @@ int idx_jnl_append(const char *data_path, u8 op, u8 rec_flags,
 			goto out;
 		}
 	}
-	/* Pad to the entry's fixed on-disk size with zeroes so the next
-	 * append starts at a record boundary. */
+	/* Pad to the fixed entry size so the next append is aligned. */
 	if (ent_sz > sizeof(ent) + payload_len) {
 		char pad[7] = { 0 };
 		unsigned int pad_len = ent_sz - sizeof(ent) - payload_len;
@@ -350,8 +327,7 @@ int idx_jnl_drain(const char *data_path)
 	if (ret)
 		return ret;
 
-	/* Fold: make the base structure durable before dropping the
-	 * log that produced it. */
+	/* Make the base durable before dropping the log. */
 	if (kern_path(data_path, 0, &dp) == 0) {
 		df = dentry_open(&dp, O_RDWR | O_CLOEXEC, current_cred());
 		if (IS_ERR(df))
@@ -370,7 +346,6 @@ int idx_jnl_drain(const char *data_path)
 	ret = jnl_write_hdr(jf, 0);
 	if (ret)
 		goto out;
-	/* Reset the log past the fresh header. */
 	truncate_setsize(file_inode(jf), IDX_JNL_HDR_SIZE);
 out:
 	if (df)
@@ -461,9 +436,7 @@ int idx_jnl_replay(const char *data_path,
 		ent_sz = idx_jnl_ent_size(payload_len);
 
 		if (off + (loff_t)ent_sz > size) {
-			/* Torn tail: the append never completed, so the
-			 * apply never ran.  Truncate it away; the
-			 * common epilogue resets the log. */
+			/* Torn tail: truncate it, the common epilogue resets the log. */
 			jnl_info("%s: torn tail at %lld, truncating\n",
 				 jnl_path, (long long)off);
 			truncate_setsize(file_inode(jf), off);
@@ -535,8 +508,7 @@ int idx_jnl_replay(const char *data_path,
 		truncate_setsize(file_inode(jf), off);
 	}
 
-	/* Full successful replay: reset the log so the applied entries
-	 * cannot be replayed again on the next boot. */
+	/* Reset the log so applied entries are not replayed again. */
 	ret = jnl_write_hdr(jf, 0);
 	if (ret == 0) {
 		truncate_setsize(file_inode(jf), IDX_JNL_HDR_SIZE);
@@ -562,11 +534,22 @@ int idx_jnl_unlink(const char *data_path)
 	if (ret)
 		return ret;
 
-	ret = kern_path(jnl_path, LOOKUP_PARENT, &parent_path);
+	slash = strrchr(jnl_path, '/');
+	if (!slash || slash == jnl_path)
+		return -EINVAL;
+	{
+		char dir[IDX_PATH_MAX];
+		size_t dlen = slash - jnl_path;
+
+		if (dlen >= sizeof(dir))
+			return -ENAMETOOLONG;
+		memcpy(dir, jnl_path, dlen);
+		dir[dlen] = '\0';
+		ret = kern_path(dir, LOOKUP_DIRECTORY, &parent_path);
+	}
 	if (ret)
 		return (ret == -ENOENT) ? 0 : ret;
 
-	slash = strrchr(jnl_path, '/');
 	inode_lock(d_inode(parent_path.dentry));
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
 	{

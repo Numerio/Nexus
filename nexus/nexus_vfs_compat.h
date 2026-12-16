@@ -27,6 +27,14 @@ static inline struct dentry *nexus_lookup_one(const char *name,
 	return lookup_one(&nop_mnt_idmap, &q, base);
 }
 
+static inline struct dentry *nexus_lookup_one_unlocked(const char *name,
+						       struct dentry *base)
+{
+	struct qstr q = QSTR(name);
+
+	return lookup_one_unlocked(&nop_mnt_idmap, &q, base);
+}
+
 static inline int nexus_vfs_mkdir(struct inode *dir, struct dentry *dentry,
 				   umode_t mode)
 {
@@ -46,6 +54,13 @@ static inline struct dentry *nexus_lookup_one(const char *name,
 					       struct dentry *base)
 {
 	return lookup_one_len(name, base, strlen(name));
+}
+
+static inline struct dentry *nexus_lookup_one_unlocked(const char *name,
+						       struct dentry *base)
+{
+	return lookup_one_unlocked(&nop_mnt_idmap, name, base,
+				   strlen(name));
 }
 
 static inline int nexus_vfs_mkdir(struct inode *dir, struct dentry *dentry,

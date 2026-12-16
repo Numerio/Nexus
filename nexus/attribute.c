@@ -561,9 +561,7 @@ long nexus_attr_ioctl_write(unsigned long arg)
 			attr_existed ? B_ATTR_CAUSE_CHANGED
 				     : B_ATTR_CAUSE_CREATED);
 
-		/* Keep index content in sync when a named index exists for
-		 * this attribute. A failure here must not fail the attribute
-		 * write; the index is best-effort. */
+		/* A failed index update must not fail the attribute write. */
 		if (d_inode(target_file->f_path.dentry->d_parent)) {
 			u64 parent_ino =
 				d_inode(target_file->f_path.dentry->d_parent)->i_ino;
@@ -706,7 +704,6 @@ long nexus_attr_ioctl_remove(unsigned long arg)
 
 	if (ret == 0) {
 		nexus_nm_notify_xattr(inode, xattr_name, B_ATTR_CAUSE_REMOVED);
-		/* Drop the index entry if this attribute is indexed. */
 		nexus_index_content_remove(inode, req.name, inode->i_ino);
 	}
 

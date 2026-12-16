@@ -2,19 +2,11 @@
 /*
  * Copyright (C) 2026 Dario Casalinuovo
  *
- * index_journal_fmt.h: shared on-disk format and pure logic for the
- * nexus index write-ahead journal (BEJNL001) and the default-attr
- * bucket piggyback columns.
+ * index_journal_fmt.h: shared on-disk format and pure logic for the index
+ * write-ahead journal (BEJNL001) and the bucket piggyback columns.
  *
- * This header is included by BOTH the kernel implementation
- * (nexus/index_journal.c, nexus/index_store.c) and the in-container
- * userland model (tests/model/).  Everything here is endian-explicit,
- * self-contained C11 with no kernel headers, so the model tests exercise
- * the exact bytes and decision functions the kernel stores on disk.
- *
- * Design: a BEJNL001-style limited WAL with rebuild fallback, a
- * 1-4 MB journal cap, log-scale size buckets and recency mtime
- * buckets piggybacked on record fragments.
+ * Included by the kernel code and the userland model (tests/model/), so
+ * it has no kernel headers and is endian-explicit.
  */
 
 #ifndef _NEXUS_INDEX_JOURNAL_FMT_H
@@ -27,8 +19,7 @@
 #include <endian.h>
 #include <stdint.h>
 #include <string.h>
-/* Match linux/types.h widths so <sys/stat.h>'s linux/types.h pull-ins
- * (which typedef the same names as unsigned long long) never clash. */
+/* Match linux/types.h widths so sys/stat.h pull-ins never clash. */
 typedef unsigned char __u8;
 typedef unsigned short __u16;
 typedef unsigned int __u32;
@@ -47,22 +38,11 @@ typedef __u64 __le64;
 #endif
 #endif
 
-/* ---------------------------------------------------------------------
- * .data record store (base format from the index content storage,
- * extended additively with two piggyback bucket bytes).
- *
- *   struct idx_rec {
- *       __le64 node_ino;
- *       __le64 parent_ino;
- *       __le32 value_len;
- *       __le32 flags;      // bit0: two bucket bytes present after value
- *       u8     value[value_len];
- *       u8     size_bucket, mtime_bucket;   // iff flags & F_BUCKETS
- *       // zero padding to 8-byte multiple
- *   };
- *
- * Old records always had flags == 0, so they parse unchanged.
- * --------------------------------------------------------------------- */
+/* .data record store (legacy format plus two piggyback bucket bytes):
+ *   struct idx_rec { le64 node_ino, le64 parent_ino, le32 value_len,
+ *                    le32 flags (bit0: buckets follow), u8 value[],
+ *                    [size_bucket, mtime_bucket], zero pad to 8 }
+ * Old records have flags == 0 and parse unchanged. */
 
 #define IDX_REC_HDR         24
 #define IDX_REC_F_BUCKETS   0x00000001u
@@ -79,14 +59,9 @@ static inline unsigned int idx_rec_size(__u32 value_len, __u32 flags)
 	return IDX_REC_HDR + ((payload + 7u) & ~7u);
 }
 
-/* Bucket columns -------------------------------------------------------
- * size_bucket:  log2 of the file size in bytes, 0..63 (0 = empty file).
- * mtime_bucket: log2 of the age in seconds at index time, 0..63
- *               (0 = modified this second).  Both are scan-path filter
- *               columns for phase-3 predicates ("size > X", "last
- *               modified > Y"); they are NOT sorted indexes; ordering
- *               remains the ordered tree layer's job.
- */
+/* Bucket columns: size_bucket is log2 of the size in bytes (0 = empty),
+ * mtime_bucket log2 of the age in seconds at index time. Both are 0..63
+ * scan-path filters, not sorted indexes. */
 
 static inline __u8 idx_bucket_size(__u64 size)
 {
@@ -110,17 +85,10 @@ static inline __u8 idx_bucket_mtime_age(__u64 age_secs)
 	return b;
 }
 
-/* ---------------------------------------------------------------------
- * Journal file: sidecar "<name>.jnl" next to "<name>.data".
- *
- * Layout: 32-byte header, then a sequence of entries.  Each entry is a
- * 32-byte fixed header plus value bytes padded to 8.  Entries are
- * self-checksummed; replay stops at the first torn/corrupt entry and
- * truncates it away (the matching apply never happened; journal append
- * precedes apply).  Corruption that is NOT a torn tail, or a journal
- * larger than the cap at replay, marks the index dirty and schedules a
- * background rebuild instead of blocking the caller.
- * --------------------------------------------------------------------- */
+/* Journal file "<name>.jnl": a 32-byte header, then entries of a 32-byte
+ * fixed header plus the value padded to 8, each self-checksummed. Replay
+ * truncates a torn entry, its apply never ran. Other corruption or an
+ * over-cap journal marks the index dirty for a background rebuild. */
 
 #define IDX_JNL_MAGIC       "BEJNL001"
 #define IDX_JNL_MAGIC_LEN   8
@@ -128,8 +96,7 @@ static inline __u8 idx_bucket_mtime_age(__u64 age_secs)
 #define IDX_JNL_HDR_SIZE    32
 #define IDX_JNL_ENT_HDR     32
 
-/* Cap: a 1-4 MB bound. Default 4 MB; the value
- * is consulted by both kernel and model via idx_jnl_cap_valid(). */
+/* Journal cap, 1-4 MB, default 4 MB. */
 #define IDX_JNL_CAP_MIN     (1u << 20)
 #define IDX_JNL_CAP_DEFAULT (4u << 20)
 #define IDX_JNL_CAP_MAX     (4u << 20)
@@ -163,11 +130,8 @@ static inline unsigned int idx_jnl_ent_size(__u32 value_len)
 	return IDX_JNL_ENT_HDR + ((value_len + 7u) & ~7u);
 }
 
-/* ---------------------------------------------------------------------
- * CRC32 (IEEE, poly 0xEDB88320), nibble table, identical in kernel and
- * userland so model-produced journals replay byte-compatibly and the
- * kernel's torn-write detection is the exact code under test.
- * --------------------------------------------------------------------- */
+/* CRC32 (IEEE, poly 0xEDB88320), nibble table, shared with the model so
+ * journals are byte-compatible. */
 
 static inline __u32 idx_crc32_update(__u32 crc, const void *data,
 				     unsigned int len)

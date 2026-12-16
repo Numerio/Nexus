@@ -2,24 +2,18 @@
 /*
  * Copyright (C) 2026 Dario Casalinuovo
  *
- * IDXORD01 typed ordered index core; see index_order.h for the layout.
+ * IDXORD01 typed ordered index core, layout in index_order.h.
  *
- * Pure mechanics: no kernel headers, no floating point, no locks (the
- * caller serializes per index with a rw_semaphore). Crash
- * consistency is intentionally absent (a journal layer owns that); every public
- * operation ends by persisting the superblock, so a half-written node
- * region is only reachable after an unclean unmount, which a future
- * fsck ioctl will reconcile.
+ * No kernel headers, no floating point, no locks: the caller serializes
+ * per index. Crash consistency belongs to the journal layer.
  *
  * Node invariants:
- *   - internal node: keys[i] = smallest key of subtree child[i];
- *     child[-1] (the leftmost child) lives in node.link;
- *   - leaf node: node.link = right sibling (range scans);
- *   - an entry with nrefs > IDXO_INLINE_REFS has its overflow refs in
- *     the fragment chain hanging off entry.frag; nrefs <= 3 implies no
- *     fragments, nrefs >= 4 implies the three inline slots are filled;
- *   - underfull leaves are tolerated (no merge/rebalance): removal
- *     deletes entries in place, the tree stays correct when sparse.
+ *   - internal node: keys[i] = smallest key of subtree child[i], the
+ *     leftmost child lives in node.link;
+ *   - leaf node: node.link = right sibling;
+ *   - nrefs <= 3 implies no fragments, nrefs >= 4 implies the three
+ *     inline slots are filled and the rest sit in the chain at entry.frag;
+ *   - underfull leaves are tolerated, there is no merge or rebalance.
  */
 
 #include "index_order.h"
@@ -31,9 +25,7 @@
 #include <linux/errno.h>
 #endif
 
-/* ------------------------------------------------------------------ *
- * Little helpers
- * ------------------------------------------------------------------ */
+/* Little helpers */
 
 static u32 idxo_align8(u32 v)
 {
@@ -53,11 +45,9 @@ static u32 idxo_int_entry_size(u32 klen)
 #define IDXO_DATA_SIZE (IDXO_NODE_SIZE - IDXO_NODE_HDR_BYTES)
 #define IDXO_MAX_DEPTH 16
 
-/* Kernel stacks are 16KB and each node image is 4KB; letting the
- * node-carrying helpers inline compiles past that (the module
- * probe measured a 17760-byte frame in idxo_insert).  Keep them
- * out of line; callers whose second node buffer must coexist with
- * the leaf buffer use the ops heap instead (the model's malloc). */
+/* Keep the node-carrying helpers out of line: inlining blew the 16KB
+ * kernel stack (17760-byte frame in idxo_insert). Callers that need a
+ * second node buffer use the ops heap. */
 #ifdef __KERNEL__
 #define idxo_noinline noinline
 #else
@@ -109,55 +99,81 @@ static int idxo_write_node(struct idxo_tree *t, u64 no,
 	return idxo_wop(t, no * IDXO_NODE_SIZE, n, IDXO_NODE_SIZE);
 }
 
-static idxo_noinline int idxo_write_super(struct idxo_tree *t)
+static idxo_noinline int idxo_write_super_body(struct idxo_tree *t, struct idxo_super *s)
 {
-	struct idxo_super s;
 
-	memset(&s, 0, sizeof(s));
-	memcpy(s.magic, IDXO_MAGIC, IDXO_MAGIC_LEN);
-	idxo_set_le32(&s.version, t->super.version);
-	idxo_set_le32(&s.node_size, t->super.node_size);
-	idxo_set_le32(&s.type, t->super.type);
-	idxo_set_le32(&s.flags, t->super.flags);
-	idxo_set_le64(&s.root, t->super.root);
-	idxo_set_le64(&s.node_count, t->super.node_count);
-	idxo_set_le64(&s.frag_next, t->super.frag_next);
-	idxo_set_le64(&s.entry_count, t->super.entry_count);
-	idxo_set_le64(&s.ino_count, t->super.ino_count);
-	return idxo_wop(t, 0, &s, IDXO_NODE_SIZE);
+	memset(s, 0, sizeof(*s));
+	memcpy(s->magic, IDXO_MAGIC, IDXO_MAGIC_LEN);
+	idxo_set_le32(&s->version, t->super.version);
+	idxo_set_le32(&s->node_size, t->super.node_size);
+	idxo_set_le32(&s->type, t->super.type);
+	idxo_set_le32(&s->flags, t->super.flags);
+	idxo_set_le64(&s->root, t->super.root);
+	idxo_set_le64(&s->node_count, t->super.node_count);
+	idxo_set_le64(&s->frag_next, t->super.frag_next);
+	idxo_set_le64(&s->entry_count, t->super.entry_count);
+	idxo_set_le64(&s->ino_count, t->super.ino_count);
+	return idxo_wop(t, 0, s, IDXO_NODE_SIZE);
 }
 
-static idxo_noinline int idxo_read_super(struct idxo_tree *t)
+static int idxo_write_super(struct idxo_tree *t)
 {
-	struct idxo_super s;
+	struct idxo_super *s;
 	int ret;
 
-	ret = idxo_rop(t, 0, &s, IDXO_NODE_SIZE);
+	if (!t)
+		return -EINVAL;
+	s = idxo_alloc(t, sizeof(*s));
+	if (!s)
+		return -ENOMEM;
+	ret = idxo_write_super_body(t, s);
+	idxo_free(t, s);
+	return ret;
+}
+
+static idxo_noinline int idxo_read_super_body(struct idxo_tree *t, struct idxo_super *s)
+{
+	int ret;
+
+	ret = idxo_rop(t, 0, s, IDXO_NODE_SIZE);
 	if (ret)
 		return ret;
-	if (memcmp(s.magic, IDXO_MAGIC, IDXO_MAGIC_LEN) != 0)
+	if (memcmp(s->magic, IDXO_MAGIC, IDXO_MAGIC_LEN) != 0)
 		return -EBADMSG;
-	if (idxo_le32(&s.version) != IDXO_VERSION
-	    || idxo_le32(&s.node_size) != IDXO_NODE_SIZE)
+	if (idxo_le32(&s->version) != IDXO_VERSION
+	    || idxo_le32(&s->node_size) != IDXO_NODE_SIZE)
 		return -EBADMSG;
 
-	t->super.version = idxo_le32(&s.version);
-	t->super.node_size = idxo_le32(&s.node_size);
-	t->super.type = idxo_le32(&s.type);
-	t->super.flags = idxo_le32(&s.flags);
-	t->super.root = idxo_le64(&s.root);
-	t->super.node_count = idxo_le64(&s.node_count);
-	t->super.frag_next = idxo_le64(&s.frag_next);
-	t->super.entry_count = idxo_le64(&s.entry_count);
-	t->super.ino_count = idxo_le64(&s.ino_count);
+	t->super.version = idxo_le32(&s->version);
+	t->super.node_size = idxo_le32(&s->node_size);
+	t->super.type = idxo_le32(&s->type);
+	t->super.flags = idxo_le32(&s->flags);
+	t->super.root = idxo_le64(&s->root);
+	t->super.node_count = idxo_le64(&s->node_count);
+	t->super.frag_next = idxo_le64(&s->frag_next);
+	t->super.entry_count = idxo_le64(&s->entry_count);
+	t->super.ino_count = idxo_le64(&s->ino_count);
 	if (t->super.root == 0 || t->super.node_count < 2)
 		return -EBADMSG;
 	return 0;
 }
 
-/* ------------------------------------------------------------------ *
- * Key codec
- * ------------------------------------------------------------------ */
+static int idxo_read_super(struct idxo_tree *t)
+{
+	struct idxo_super *s;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	s = idxo_alloc(t, sizeof(*s));
+	if (!s)
+		return -ENOMEM;
+	ret = idxo_read_super_body(t, s);
+	idxo_free(t, s);
+	return ret;
+}
+
+/* Key codec */
 
 int idxo_key_is_stringy(u32 type)
 {
@@ -187,6 +203,13 @@ int idxo_key_from_value(u32 type, const u8 *val, u32 val_len,
 		need = 1;
 		break;
 	case IDXO_TYPE_STRING:
+		/* Strings arrive NUL-terminated; the key is the text alone. */
+		while (val_len > 0 && val[val_len - 1] == '\0')
+			val_len--;
+		if (val_len == 0)
+			return -EINVAL;
+		need = val_len;
+		break;
 	case IDXO_TYPE_RAW:
 		need = val_len;
 		break;
@@ -197,8 +220,7 @@ int idxo_key_from_value(u32 type, const u8 *val, u32 val_len,
 	if (val_len != need)
 		return -EINVAL;
 
-	/* Attribute payloads arrive in host byte order; VOS targets
-	 * little-endian, which is exactly the on-disk key encoding. */
+	/* Host-order payloads are already the little-endian key encoding. */
 	memcpy(out, val, val_len);
 	*out_len = val_len;
 	return 0;
@@ -246,9 +268,8 @@ static int idxo_parse_u64(const char *s, u32 len, bool want_signed, u64 *out)
 	return 0;
 }
 
-/* "0x" / "0X" + 1..max_digits hex digits: raw bit pattern; this is how
- * QueryPredicate.cpp ValueNode<float/double>::GetString serializes
- * (see src/kits/storage/QueryPredicate.cpp:264-295). */
+/* "0x" / "0X" + 1..max_digits hex digits: the raw bit pattern, as
+ * QueryPredicate.cpp serializes floats and doubles. */
 static int idxo_parse_hex_bits(const char *s, u32 len, u32 max_digits,
 			       u64 *out)
 {
@@ -329,9 +350,8 @@ int idxo_key_from_string(u32 type, const char *s, u32 s_len,
 		*out_len = 8;
 		return 0;
 	case IDXO_TYPE_FLOAT:
-		/* Bit-pattern form only: the kernel must not execute
-		 * floating point. Plain decimal literals fall back to
-		 * the scan path; those queries fall back to the walk. */
+		/* Bit-pattern form only, the kernel must not execute floating point.
+		 * Decimal literals fall back to the walk. */
 		ret = idxo_parse_hex_bits(s, s_len, 8, &v);
 		if (ret)
 			return ret;
@@ -458,9 +478,7 @@ u32 idxo_glob_prefix(const char *s, u32 s_len, int *has_glob)
 	return s_len;
 }
 
-/* ------------------------------------------------------------------ *
- * Node entry accessors
- * ------------------------------------------------------------------ */
+/* Node entry accessors */
 
 struct idxo_leaf_ent {
 	u32	off;
@@ -576,37 +594,36 @@ static int idxo_leaf_off_of(struct idxo_node *n, u32 idx, u32 *out)
 /* Descend to the leaf owning `key`. Path[] gets the node numbers,
  * ins_path[] the separator slot each level would take if that level's
  * child splits (0 = descended via leftmost). */
-static idxo_noinline int idxo_find_leaf(struct idxo_tree *t, const u8 *key,
+static idxo_noinline int idxo_find_leaf_body(struct idxo_tree *t, const u8 *key,
 					u32 klen, u64 *path, u32 *ins_path,
-					u32 *depth, u64 *leaf_no)
+					u32 *depth, u64 *leaf_no, struct idxo_node *n)
 {
 	u64 no = t->super.root;
-	struct idxo_node n;
 	int ret;
 
 	*depth = 0;
 	for (;;) {
-		ret = idxo_read_node(t, no, &n);
+		ret = idxo_read_node(t, no, n);
 		if (ret)
 			return ret;
-		if (idxo_le32(&n.kind) == IDXO_NODE_LEAF) {
+		if (idxo_le32(&n->kind) == IDXO_NODE_LEAF) {
 			*leaf_no = no;
 			return 0;
 		}
-		if (idxo_le32(&n.kind) != IDXO_NODE_INTERNAL)
+		if (idxo_le32(&n->kind) != IDXO_NODE_INTERNAL)
 			return -EBADMSG;
 		if (*depth >= IDXO_MAX_DEPTH)
 			return -EBADMSG;
 		path[*depth] = no;
 
 		{
-			u64 child = idxo_le64(&n.link);
+			u64 child = idxo_le64(&n->link);
 			u32 i, off = 0, chosen = 0;
-			u32 nk = idxo_le32(&n.nkeys);
+			u32 nk = idxo_le32(&n->nkeys);
 
 			for (i = 0; i < nk; i++) {
 				struct idxo_int_ent e;
-				int c, ret2 = idxo_int_ent_at(&n, off, &e);
+				int c, ret2 = idxo_int_ent_at(n, off, &e);
 
 				if (ret2)
 					return ret2;
@@ -625,9 +642,24 @@ static idxo_noinline int idxo_find_leaf(struct idxo_tree *t, const u8 *key,
 	}
 }
 
-/* ------------------------------------------------------------------ *
- * Node allocation, internal insert/split, root growth
- * ------------------------------------------------------------------ */
+static int idxo_find_leaf(struct idxo_tree *t, const u8 *key,
+					u32 klen, u64 *path, u32 *ins_path,
+					u32 *depth, u64 *leaf_no)
+{
+	struct idxo_node *n;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	n = idxo_alloc(t, sizeof(*n));
+	if (!n)
+		return -ENOMEM;
+	ret = idxo_find_leaf_body(t, key, klen, path, ins_path, depth, leaf_no, n);
+	idxo_free(t, n);
+	return ret;
+}
+
+/* Node allocation, internal insert/split, root growth */
 
 static int idxo_alloc_node(struct idxo_tree *t, u32 kind,
 			   u64 *out_no, struct idxo_node *n)
@@ -693,11 +725,10 @@ static int idxo_int_insert(struct idxo_tree *t, struct idxo_node *n, u32 ins,
 
 /* Split a full internal node. Right half becomes *right_no; the key of
  * entry[mid] is the separator to push up (copied to sep/sep_len). */
-static idxo_noinline int idxo_int_split(struct idxo_tree *t, u64 no,
+static idxo_noinline int idxo_int_split_body(struct idxo_tree *t, u64 no,
 					struct idxo_node *n,
-					u8 *sep, u32 *sep_len, u64 *right_no)
+					u8 *sep, u32 *sep_len, u64 *right_no, struct idxo_node *r)
 {
-	struct idxo_node r;
 	u32 nk = idxo_le32(&n->nkeys);
 	u32 mid = nk / 2;
 	u32 i, off = 0, at = 0, roff = 0;
@@ -734,10 +765,10 @@ static idxo_noinline int idxo_int_split(struct idxo_tree *t, u64 no,
 		at = off;
 	}
 
-	ret = idxo_alloc_node(t, IDXO_NODE_INTERNAL, &rn, &r);
+	ret = idxo_alloc_node(t, IDXO_NODE_INTERNAL, &rn, r);
 	if (ret)
 		return ret;
-	idxo_set_le64(&r.link, mid_child);
+	idxo_set_le64(&r->link, mid_child);
 
 	for (i = mid + 1; i < nk; i++) {
 		struct idxo_int_ent e;
@@ -747,14 +778,14 @@ static idxo_noinline int idxo_int_split(struct idxo_tree *t, u64 no,
 		if (ret)
 			return ret;
 		esz = idxo_int_entry_size(e.key_len);
-		memcpy(r.data + roff, n->data + at, esz);
+		memcpy(r->data + roff, n->data + at, esz);
 		roff += esz;
 		at += esz;
 	}
-	idxo_set_le32(&r.nkeys, nk - mid - 1);
+	idxo_set_le32(&r->nkeys, nk - mid - 1);
 
 	idxo_set_le32(&n->nkeys, mid);
-	ret = idxo_write_node(t, rn, &r);
+	ret = idxo_write_node(t, rn, r);
 	if (ret)
 		return ret;
 	ret = idxo_write_node(t, no, n);
@@ -764,38 +795,65 @@ static idxo_noinline int idxo_int_split(struct idxo_tree *t, u64 no,
 	return 0;
 }
 
-static idxo_noinline int idxo_grow_root(struct idxo_tree *t, const u8 *sep,
-					u32 sep_len, u64 left, u64 right)
+static int idxo_int_split(struct idxo_tree *t, u64 no,
+					struct idxo_node *n,
+					u8 *sep, u32 *sep_len, u64 *right_no)
 {
-	struct idxo_node nr;
+	struct idxo_node *r;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	r = idxo_alloc(t, sizeof(*r));
+	if (!r)
+		return -ENOMEM;
+	ret = idxo_int_split_body(t, no, n, sep, sep_len, right_no, r);
+	idxo_free(t, r);
+	return ret;
+}
+
+static idxo_noinline int idxo_grow_root_body(struct idxo_tree *t, const u8 *sep,
+					u32 sep_len, u64 left, u64 right, struct idxo_node *nr)
+{
 	u64 new_root;
 	int ret;
 
-	ret = idxo_alloc_node(t, IDXO_NODE_INTERNAL, &new_root, &nr);
+	ret = idxo_alloc_node(t, IDXO_NODE_INTERNAL, &new_root, nr);
 	if (ret)
 		return ret;
-	idxo_set_le64(&nr.link, left);
-	ret = idxo_int_insert(t, &nr, 0, sep, sep_len, right);
+	idxo_set_le64(&nr->link, left);
+	ret = idxo_int_insert(t, nr, 0, sep, sep_len, right);
 	if (ret)
 		return ret;
-	ret = idxo_write_node(t, new_root, &nr);
+	ret = idxo_write_node(t, new_root, nr);
 	if (ret)
 		return ret;
 	t->super.root = new_root;
 	return 0;
 }
 
-/* ------------------------------------------------------------------ *
- * Fragment nodes (overflow refs past the inline-3 model)
+static int idxo_grow_root(struct idxo_tree *t, const u8 *sep,
+					u32 sep_len, u64 left, u64 right)
+{
+	struct idxo_node *nr;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	nr = idxo_alloc(t, sizeof(*nr));
+	if (!nr)
+		return -ENOMEM;
+	ret = idxo_grow_root_body(t, sep, sep_len, left, right, nr);
+	idxo_free(t, nr);
+	return ret;
+}
+
+/* Fragment nodes (overflow refs past the inline three)
  *
- * A fragment node is a normal 4K node with kind IDXO_NODE_FRAG:
- *   data: le32 nrefs; u8 pad[4]; refs[nrefs] x {le64 node_ino,
- *         le64 parent_ino}
- *   link: next fragment node of the chain (0 = end).
- * Refs append into the last node of the chain while it has room
- * (IDXO_FRAG_NODE_REFS per node), else a fresh node is pushed at the
- * head. Unlinked fragment nodes are not reused (fsck territory).
- * ------------------------------------------------------------------ */
+ * A normal 4K node of kind IDXO_NODE_FRAG: le32 nrefs, 4 pad bytes, then
+ * (le64 node_ino, le64 parent_ino) pairs, link = next fragment (0 = end).
+ * Refs append to the last node while it has room, else a new head is
+ * pushed. Unlinked fragment nodes are not reused. */
 
 #define IDXO_FRAG_NODE_REFS ((IDXO_DATA_SIZE - 8u) / 16u)
 
@@ -817,39 +875,35 @@ static int idxo_frag_node_read(struct idxo_tree *t, u64 no,
 
 /* Append (ino,parent) to the chain rooted at *head (updating *head when
  * a new node is pushed). */
-static idxo_noinline int idxo_frag_push(struct idxo_tree *t, u64 ino,
-					u64 parent, u64 *head)
+static idxo_noinline int idxo_frag_push_body(struct idxo_tree *t, u64 ino,
+					u64 parent, u64 *head, struct idxo_node *n)
 {
 	u64 cur = *head, prev = 0;
-	struct idxo_node n;
 	u32 nrefs = 0;
 	u32 guard = 0;
 	int ret;
 
-	/* Find the last node with room. */
 	while (cur) {
-		ret = idxo_frag_node_read(t, cur, &n, &nrefs);
+		ret = idxo_frag_node_read(t, cur, n, &nrefs);
 		if (ret)
 			return ret;
 		prev = cur;
 		if (nrefs < IDXO_FRAG_NODE_REFS)
 			break;
-		cur = idxo_le64(&n.link);
+		cur = idxo_le64(&n->link);
 		if (++guard > 0x1000000u)
 			return -EBADMSG;
 	}
 
 	if (cur) {
-		idxo_set_le32(n.data, nrefs + 1);
-		idxo_set_le64(n.data + 8 + nrefs * 16, ino);
-		idxo_set_le64(n.data + 8 + nrefs * 16 + 8, parent);
-		return idxo_write_node(t, cur, &n);
+		idxo_set_le32(n->data, nrefs + 1);
+		idxo_set_le64(n->data + 8 + nrefs * 16, ino);
+		idxo_set_le64(n->data + 8 + nrefs * 16 + 8, parent);
+		return idxo_write_node(t, cur, n);
 	}
 
-	/* Chain full everywhere (or empty): push a fresh head node.
-	 * fn is on the ops heap: with n it would be two node images in
-	 * one frame, and callers chain into here under their own leaf
-	 * buffer (kernel stack is 16KB). */
+	/* fn lives on the ops heap: with n it would be two node images in one
+	 * frame under the caller's leaf buffer. */
 	{
 		u64 no;
 		struct idxo_node *fn;
@@ -877,33 +931,46 @@ static idxo_noinline int idxo_frag_push(struct idxo_tree *t, u64 ino,
 	}
 }
 
-/* Walk a fragment chain, emitting every ref (visit gets the owning
- * entry's key so callbacks see one uniform contract). If find_ino != 0,
- * stop at the ref holding that inode: *found_no = its node,
- * *found_slot = slot, return 1. */
-static idxo_noinline int idxo_frag_walk(struct idxo_tree *t,
+static int idxo_frag_push(struct idxo_tree *t, u64 ino,
+					u64 parent, u64 *head)
+{
+	struct idxo_node *n;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	n = idxo_alloc(t, sizeof(*n));
+	if (!n)
+		return -ENOMEM;
+	ret = idxo_frag_push_body(t, ino, parent, head, n);
+	idxo_free(t, n);
+	return ret;
+}
+
+/* Walk a fragment chain, emitting every ref. With find_ino != 0, stop at
+ * that inode and return 1 with *found_no and *found_slot set. */
+static idxo_noinline int idxo_frag_walk_body(struct idxo_tree *t,
 					const u8 *frag_field,
 					const u8 *key, u32 key_len,
 					idxo_emit_fn visit, void *vctx,
 					u64 find_ino, u64 *found_no,
-					u32 *found_slot)
+					u32 *found_slot, struct idxo_node *n)
 {
 	u64 no = idxo_le64(frag_field);
 	u32 guard = 0;
 
 	while (no) {
-		struct idxo_node n;
 		u32 nrefs, i;
-		int ret = idxo_frag_node_read(t, no, &n, &nrefs);
+		int ret = idxo_frag_node_read(t, no, n, &nrefs);
 
 		if (ret)
 			return ret;
 		for (i = 0; i < nrefs; i++) {
-			u64 ino = idxo_le64(n.data + 8 + i * 16);
+			u64 ino = idxo_le64(n->data + 8 + i * 16);
 
 			if (visit) {
 				int r = visit(key, key_len, ino,
-					      idxo_le64(n.data + 8 + i * 16
+					      idxo_le64(n->data + 8 + i * 16
 							+ 8), vctx);
 
 				if (r)
@@ -917,11 +984,31 @@ static idxo_noinline int idxo_frag_walk(struct idxo_tree *t,
 				return 1;
 			}
 		}
-		no = idxo_le64(&n.link);
+		no = idxo_le64(&n->link);
 		if (++guard > 0x1000000u)
 			return -EBADMSG;
 	}
 	return 0;
+}
+
+static int idxo_frag_walk(struct idxo_tree *t,
+					const u8 *frag_field,
+					const u8 *key, u32 key_len,
+					idxo_emit_fn visit, void *vctx,
+					u64 find_ino, u64 *found_no,
+					u32 *found_slot)
+{
+	struct idxo_node *n;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	n = idxo_alloc(t, sizeof(*n));
+	if (!n)
+		return -ENOMEM;
+	ret = idxo_frag_walk_body(t, frag_field, key, key_len, visit, vctx, find_ino, found_no, found_slot, n);
+	idxo_free(t, n);
+	return ret;
 }
 
 static int idxo_emit_entry_refs(struct idxo_tree *t, struct idxo_leaf_ent *e,
@@ -950,20 +1037,16 @@ static int idxo_emit_entry_refs(struct idxo_tree *t, struct idxo_leaf_ent *e,
 	return 0;
 }
 
-/* ------------------------------------------------------------------ *
- * Public operations
- * ------------------------------------------------------------------ */
+/* Public operations */
 
-int idxo_format(struct idxo_tree *t, u32 type)
+static idxo_noinline int idxo_format_body(struct idxo_tree *t, u32 type, struct idxo_node *leaf)
 {
-	struct idxo_node leaf;
 	int ret;
 
 	if (!t || !t->ops || !t->ops->write)
 		return -EINVAL;
 
-	/* Start from a clean image: migration formats over a legacy
-	 * record stream whose bytes must not linger past the new tree. */
+	/* Start from a clean image: migration must not leave legacy bytes. */
 	if (t->ops->truncate) {
 		int ret = t->ops->truncate(t->ctx, 0);
 
@@ -980,14 +1063,29 @@ int idxo_format(struct idxo_tree *t, u32 type)
 	t->super.node_count = 2;
 	t->super.frag_next = 2ull * IDXO_NODE_SIZE;
 
-	memset(&leaf, 0, IDXO_NODE_SIZE);
-	idxo_set_le64(&leaf.self, 1);
-	idxo_set_le32(&leaf.kind, IDXO_NODE_LEAF);
+	memset(leaf, 0, IDXO_NODE_SIZE);
+	idxo_set_le64(&leaf->self, 1);
+	idxo_set_le32(&leaf->kind, IDXO_NODE_LEAF);
 
 	ret = idxo_write_super(t);
 	if (ret)
 		return ret;
-	return idxo_write_node(t, 1, &leaf);
+	return idxo_write_node(t, 1, leaf);
+}
+
+int idxo_format(struct idxo_tree *t, u32 type)
+{
+	struct idxo_node *leaf;
+	int ret;
+
+	if (!t || !t->ops)
+		return -EINVAL;
+	leaf = idxo_alloc(t, sizeof(*leaf));
+	if (!leaf)
+		return -ENOMEM;
+	ret = idxo_format_body(t, type, leaf);
+	idxo_free(t, leaf);
+	return ret;
 }
 
 int idxo_open(struct idxo_tree *t)
@@ -999,14 +1097,13 @@ int idxo_open(struct idxo_tree *t)
 	return idxo_read_super(t);
 }
 
-int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
-		u64 node_ino, u64 parent_ino)
+static idxo_noinline int idxo_insert_body(struct idxo_tree *t, const u8 *key, u32 key_len,
+		u64 node_ino, u64 parent_ino, struct idxo_node *leaf)
 {
 	u64 path[IDXO_MAX_DEPTH];
 	u32 ins_path[IDXO_MAX_DEPTH];
 	u32 depth = 0, slot = 0;
 	u64 leaf_no = 0;
-	struct idxo_node leaf;
 	int ret, found;
 	u32 esz, nk, total = 0, off = 0, i;
 
@@ -1018,28 +1115,27 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 			     &leaf_no);
 	if (ret)
 		return ret;
-	ret = idxo_read_node(t, leaf_no, &leaf);
+	ret = idxo_read_node(t, leaf_no, leaf);
 	if (ret)
 		return ret;
-	if (idxo_le32(&leaf.kind) != IDXO_NODE_LEAF)
+	if (idxo_le32(&leaf->kind) != IDXO_NODE_LEAF)
 		return -EBADMSG;
 
-	found = idxo_leaf_find(t, &leaf, key, key_len, &slot);
+	found = idxo_leaf_find(t, leaf, key, key_len, &slot);
 	if (found) {
 		struct idxo_leaf_ent e;
 
-		ret = idxo_leaf_off_of(&leaf, slot, &off);
+		ret = idxo_leaf_off_of(leaf, slot, &off);
 		if (ret)
 			return ret;
-		ret = idxo_leaf_ent_at(&leaf, off, &e);
+		ret = idxo_leaf_ent_at(leaf, off, &e);
 		if (ret)
 			return ret;
 
-		/* Existing member? Refresh the parent in place. */
 		for (i = 0; i < IDXO_INLINE_REFS; i++) {
 			if (idxo_le64(e.refs + i * 16) == node_ino) {
 				idxo_set_le64(e.refs + i * 16 + 8, parent_ino);
-				return idxo_write_node(t, leaf_no, &leaf);
+				return idxo_write_node(t, leaf_no, leaf);
 			}
 		}
 		if (idxo_le64(e.frag)) {
@@ -1051,7 +1147,7 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 			if (r < 0)
 				return r;
 			if (r == 1) {
-				/* Heap: coexists with the caller's leaf. */
+				/* Heap: coexists with the caller's leaf-> */
 				struct idxo_node *fn;
 				u32 nrefs;
 
@@ -1071,7 +1167,6 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 			}
 		}
 
-		/* New member of an existing key. */
 		{
 			u32 n = e.nrefs;
 
@@ -1090,48 +1185,46 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 				idxo_set_le32(e.nrefs_p, n + 1);
 			}
 			t->super.ino_count++;
-			return idxo_write_node(t, leaf_no, &leaf);
+			return idxo_write_node(t, leaf_no, leaf);
 		}
 	}
 
-	/* New key. */
 	esz = idxo_leaf_entry_size(key_len);
-	nk = idxo_le32(&leaf.nkeys);
+	nk = idxo_le32(&leaf->nkeys);
 	for (i = 0; i < nk; i++) {
 		struct idxo_leaf_ent e;
 
-		ret = idxo_leaf_ent_at(&leaf, total, &e);
+		ret = idxo_leaf_ent_at(leaf, total, &e);
 		if (ret)
 			return ret;
 		total += idxo_leaf_entry_size(e.key_len);
 	}
-	ret = idxo_leaf_off_of(&leaf, slot, &off);
+	ret = idxo_leaf_off_of(leaf, slot, &off);
 	if (ret)
 		return ret;
 
 	if (total + esz <= IDXO_DATA_SIZE) {
-		memmove(leaf.data + off + esz, leaf.data + off, total - off);
-		memset(leaf.data + off, 0, esz);
-		idxo_set_le32(leaf.data + off, key_len);
-		idxo_set_le32(leaf.data + off + 4, 1);
-		memcpy(leaf.data + off + 8, key, key_len);
-		idxo_set_le64(leaf.data + off + idxo_align8(8u + key_len),
+		memmove(leaf->data + off + esz, leaf->data + off, total - off);
+		memset(leaf->data + off, 0, esz);
+		idxo_set_le32(leaf->data + off, key_len);
+		idxo_set_le32(leaf->data + off + 4, 1);
+		memcpy(leaf->data + off + 8, key, key_len);
+		idxo_set_le64(leaf->data + off + idxo_align8(8u + key_len),
 			      node_ino);
-		idxo_set_le64(leaf.data + off + idxo_align8(8u + key_len) + 8,
+		idxo_set_le64(leaf->data + off + idxo_align8(8u + key_len) + 8,
 			      parent_ino);
-		idxo_set_le32(&leaf.nkeys, nk + 1);
+		idxo_set_le32(&leaf->nkeys, nk + 1);
 		t->super.entry_count++;
 		t->super.ino_count++;
-		ret = idxo_write_node(t, leaf_no, &leaf);
+		ret = idxo_write_node(t, leaf_no, leaf);
 		if (ret)
 			return ret;
 		return idxo_write_super(t);
 	}
 
-	/* Leaf is full: assemble old entries + the new one in a temp
-	 * image, then split left/right at the midpoint.  right and the
-	 * propagate-loop parent are heap buffers: three node images in
-	 * this frame would overflow a 16KB kernel stack. */
+	/* Leaf is full: build old + new in a temp image and split at the
+	 * midpoint. right and the parent are heap buffers, three node images
+	 * would overflow the kernel stack. */
 	{
 		u32 new_total = total + esz;
 		u8 *tmp;
@@ -1149,7 +1242,7 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 			idxo_free(t, tmp);
 			return -ENOMEM;
 		}
-		memcpy(tmp, leaf.data, total);
+		memcpy(tmp, leaf->data, total);
 		memmove(tmp + off + esz, tmp + off, total - off);
 		memset(tmp + off, 0, esz);
 		idxo_set_le32(tmp + off, key_len);
@@ -1159,8 +1252,7 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 		idxo_set_le64(tmp + off + idxo_align8(8u + key_len) + 8,
 			      parent_ino);
 
-		/* Walk tmp to the midpoint entry boundary; the right half
-		 * starts there. Target = half of the (old + new) entries. */
+		/* The right half starts at the midpoint entry boundary. */
 		{
 			u32 target = (nk + 1) / 2;
 			u32 q = 0;
@@ -1191,7 +1283,6 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 			return -EBADMSG;
 		}
 
-		/* Separator = first key of the right half. */
 		{
 			u32 klen = idxo_le32(tmp + mid_off);
 
@@ -1206,7 +1297,6 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 			sep_len = klen;
 		}
 
-		/* Right half image. */
 		ret = idxo_alloc_node(t, IDXO_NODE_LEAF, &right_no, right);
 		if (ret) {
 			idxo_free(t, right);
@@ -1240,28 +1330,26 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 			}
 		}
 		idxo_set_le32(&right->nkeys, right_nkeys);
-		idxo_set_le64(&right->link, idxo_le64(&leaf.link));
+		idxo_set_le64(&right->link, idxo_le64(&leaf->link));
 
-		/* Left half image. */
-		memcpy(leaf.data, tmp, mid_off);
+		memcpy(leaf->data, tmp, mid_off);
 		if (mid_off < IDXO_DATA_SIZE)
-			memset(leaf.data + mid_off, 0, IDXO_DATA_SIZE - mid_off);
-		idxo_set_le32(&leaf.nkeys, seen);
-		idxo_set_le64(&leaf.link, right_no);
+			memset(leaf->data + mid_off, 0, IDXO_DATA_SIZE - mid_off);
+		idxo_set_le32(&leaf->nkeys, seen);
+		idxo_set_le64(&leaf->link, right_no);
 		idxo_free(t, tmp);
 
 		ret = idxo_write_node(t, right_no, right);
 		idxo_free(t, right);
 		if (ret)
 			return ret;
-		ret = idxo_write_node(t, leaf_no, &leaf);
+		ret = idxo_write_node(t, leaf_no, leaf);
 		if (ret)
 			return ret;
 
 		t->super.entry_count++;
 		t->super.ino_count++;
 
-		/* Propagate the separator upward. */
 		{
 			u64 child = right_no;
 			u32 d = depth;
@@ -1319,14 +1407,29 @@ int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
 	}
 }
 
-int idxo_remove(struct idxo_tree *t, const u8 *key, u32 key_len,
-		u64 node_ino)
+int idxo_insert(struct idxo_tree *t, const u8 *key, u32 key_len,
+		u64 node_ino, u64 parent_ino)
+{
+	struct idxo_node *leaf;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	leaf = idxo_alloc(t, sizeof(*leaf));
+	if (!leaf)
+		return -ENOMEM;
+	ret = idxo_insert_body(t, key, key_len, node_ino, parent_ino, leaf);
+	idxo_free(t, leaf);
+	return ret;
+}
+
+static idxo_noinline int idxo_remove_body(struct idxo_tree *t, const u8 *key, u32 key_len,
+		u64 node_ino, struct idxo_node *leaf)
 {
 	u64 path[IDXO_MAX_DEPTH];
 	u32 ins_path[IDXO_MAX_DEPTH];
 	u32 depth = 0, slot = 0;
 	u64 leaf_no = 0;
-	struct idxo_node leaf;
 	struct idxo_leaf_ent e;
 	u32 off;
 	int ret, found, nrefs;
@@ -1339,32 +1442,29 @@ int idxo_remove(struct idxo_tree *t, const u8 *key, u32 key_len,
 			     &leaf_no);
 	if (ret)
 		return ret;
-	ret = idxo_read_node(t, leaf_no, &leaf);
+	ret = idxo_read_node(t, leaf_no, leaf);
 	if (ret)
 		return ret;
 
-	found = idxo_leaf_find(t, &leaf, key, key_len, &slot);
+	found = idxo_leaf_find(t, leaf, key, key_len, &slot);
 	if (!found)
 		return -ENOENT;
-	ret = idxo_leaf_off_of(&leaf, slot, &off);
+	ret = idxo_leaf_off_of(leaf, slot, &off);
 	if (ret)
 		return ret;
-	ret = idxo_leaf_ent_at(&leaf, off, &e);
+	ret = idxo_leaf_ent_at(leaf, off, &e);
 	if (ret)
 		return ret;
 
 	nrefs = (int)e.nrefs;
 
-	/* Inline member? */
 	{
 		u32 i;
 
 		for (i = 0; i < IDXO_INLINE_REFS; i++) {
 			if (idxo_le64(e.refs + i * 16) != node_ino)
 				continue;
-			/* Shift later inline refs down. The entry size does
-			 * not change (slots are fixed); a zero hole is fine
-			 * because scans skip zero slots. */
+			/* The entry size is fixed, a zero hole is fine since scans skip it. */
 			{
 				u32 j;
 
@@ -1383,7 +1483,6 @@ int idxo_remove(struct idxo_tree *t, const u8 *key, u32 key_len,
 		}
 	}
 
-	/* Fragment member? */
 	if (idxo_le64(e.frag)) {
 		u64 fno = 0;
 		u32 fslot = 0;
@@ -1393,7 +1492,7 @@ int idxo_remove(struct idxo_tree *t, const u8 *key, u32 key_len,
 		if (r < 0)
 			return r;
 		if (r == 1) {
-			/* Heap: coexists with the caller's leaf. */
+			/* Heap: coexists with the caller's leaf-> */
 			struct idxo_node *fn;
 			u32 fnrefs;
 			u32 j;
@@ -1410,7 +1509,6 @@ int idxo_remove(struct idxo_tree *t, const u8 *key, u32 key_len,
 				idxo_free(t, fn);
 				return -EBADMSG;
 			}
-			/* Compact refs within the node. */
 			for (j = fslot + 1; j < fnrefs; j++)
 				memcpy(fn->data + 8 + (j - 1) * 16,
 				       fn->data + 8 + j * 16, 16);
@@ -1419,7 +1517,6 @@ int idxo_remove(struct idxo_tree *t, const u8 *key, u32 key_len,
 			idxo_set_le32(fn->data, fnrefs - 1);
 
 			if (fnrefs - 1 == 0) {
-				/* Unlink the emptied node from the chain. */
 				u64 pred = 0, cur = idxo_le64(e.frag);
 				u32 guard = 0;
 				struct idxo_node *pn;
@@ -1494,31 +1591,46 @@ refs_done:
 	t->super.ino_count--;
 
 	if (idxo_le32(e.nrefs_p) == 0) {
-		u32 nk = idxo_le32(&leaf.nkeys);
+		u32 nk = idxo_le32(&leaf->nkeys);
 		u32 bsz = idxo_leaf_entry_size(e.key_len);
 
-		memmove(leaf.data + off, leaf.data + off + bsz,
+		memmove(leaf->data + off, leaf->data + off + bsz,
 			IDXO_DATA_SIZE - off - bsz);
-		memset(leaf.data + IDXO_DATA_SIZE - bsz, 0, bsz);
-		idxo_set_le32(&leaf.nkeys, nk - 1);
+		memset(leaf->data + IDXO_DATA_SIZE - bsz, 0, bsz);
+		idxo_set_le32(&leaf->nkeys, nk - 1);
 		if (t->super.entry_count)
 			t->super.entry_count--;
 	}
 
-	ret = idxo_write_node(t, leaf_no, &leaf);
+	ret = idxo_write_node(t, leaf_no, leaf);
 	if (ret)
 		return ret;
 	return idxo_write_super(t);
 }
 
-int idxo_lookup_exact(struct idxo_tree *t, const u8 *key, u32 key_len,
-		      idxo_emit_fn emit, void *ctx)
+int idxo_remove(struct idxo_tree *t, const u8 *key, u32 key_len,
+		u64 node_ino)
+{
+	struct idxo_node *leaf;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	leaf = idxo_alloc(t, sizeof(*leaf));
+	if (!leaf)
+		return -ENOMEM;
+	ret = idxo_remove_body(t, key, key_len, node_ino, leaf);
+	idxo_free(t, leaf);
+	return ret;
+}
+
+static idxo_noinline int idxo_lookup_exact_body(struct idxo_tree *t, const u8 *key, u32 key_len,
+		      idxo_emit_fn emit, void *ctx, struct idxo_node *leaf)
 {
 	u64 path[IDXO_MAX_DEPTH];
 	u32 ins_path[IDXO_MAX_DEPTH];
 	u32 depth = 0, slot = 0;
 	u64 leaf_no = 0;
-	struct idxo_node leaf;
 	struct idxo_leaf_ent e;
 	u32 off;
 	int ret, found;
@@ -1530,32 +1642,47 @@ int idxo_lookup_exact(struct idxo_tree *t, const u8 *key, u32 key_len,
 			     &leaf_no);
 	if (ret)
 		return ret;
-	ret = idxo_read_node(t, leaf_no, &leaf);
+	ret = idxo_read_node(t, leaf_no, leaf);
 	if (ret)
 		return ret;
 
-	found = idxo_leaf_find(t, &leaf, key, key_len, &slot);
+	found = idxo_leaf_find(t, leaf, key, key_len, &slot);
 	if (!found)
 		return 0;
-	ret = idxo_leaf_off_of(&leaf, slot, &off);
+	ret = idxo_leaf_off_of(leaf, slot, &off);
 	if (ret)
 		return ret;
-	ret = idxo_leaf_ent_at(&leaf, off, &e);
+	ret = idxo_leaf_ent_at(leaf, off, &e);
 	if (ret)
 		return ret;
 	return idxo_emit_entry_refs(t, &e, emit, ctx);
 }
 
-int idxo_lookup_range(struct idxo_tree *t,
+int idxo_lookup_exact(struct idxo_tree *t, const u8 *key, u32 key_len,
+		      idxo_emit_fn emit, void *ctx)
+{
+	struct idxo_node *leaf;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	leaf = idxo_alloc(t, sizeof(*leaf));
+	if (!leaf)
+		return -ENOMEM;
+	ret = idxo_lookup_exact_body(t, key, key_len, emit, ctx, leaf);
+	idxo_free(t, leaf);
+	return ret;
+}
+
+static idxo_noinline int idxo_lookup_range_body(struct idxo_tree *t,
 		      const u8 *from, u32 from_len,
 		      const u8 *to, u32 to_len,
-		      idxo_emit_fn emit, void *ctx)
+		      idxo_emit_fn emit, void *ctx, struct idxo_node *leaf)
 {
 	u64 path[IDXO_MAX_DEPTH];
 	u32 ins_path[IDXO_MAX_DEPTH];
 	u32 depth = 0;
 	u64 leaf_no = 0;
-	struct idxo_node leaf;
 	u64 no;
 	int ret;
 
@@ -1571,18 +1698,18 @@ int idxo_lookup_range(struct idxo_tree *t,
 	for (;;) {
 		u32 nk, i, off = 0;
 
-		ret = idxo_read_node(t, no, &leaf);
+		ret = idxo_read_node(t, no, leaf);
 		if (ret)
 			return ret;
-		if (idxo_le32(&leaf.kind) != IDXO_NODE_LEAF)
+		if (idxo_le32(&leaf->kind) != IDXO_NODE_LEAF)
 			return -EBADMSG;
-		nk = idxo_le32(&leaf.nkeys);
+		nk = idxo_le32(&leaf->nkeys);
 
 		for (i = 0; i < nk; i++) {
 			struct idxo_leaf_ent e;
 			int c;
 
-			ret = idxo_leaf_ent_at(&leaf, off, &e);
+			ret = idxo_leaf_ent_at(leaf, off, &e);
 			if (ret)
 				return ret;
 			off += idxo_leaf_entry_size(e.key_len);
@@ -1603,10 +1730,28 @@ int idxo_lookup_range(struct idxo_tree *t,
 				return ret;
 		}
 
-		no = idxo_le64(&leaf.link);
+		no = idxo_le64(&leaf->link);
 		if (!no)
 			return 0;
 	}
+}
+
+int idxo_lookup_range(struct idxo_tree *t,
+		      const u8 *from, u32 from_len,
+		      const u8 *to, u32 to_len,
+		      idxo_emit_fn emit, void *ctx)
+{
+	struct idxo_node *leaf;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	leaf = idxo_alloc(t, sizeof(*leaf));
+	if (!leaf)
+		return -ENOMEM;
+	ret = idxo_lookup_range_body(t, from, from_len, to, to_len, emit, ctx, leaf);
+	idxo_free(t, leaf);
+	return ret;
 }
 
 struct idxo_foreach_state {
@@ -1623,9 +1768,8 @@ static int idxo_foreach_visit(const u8 *key, u32 key_len,
 	return st->fn(st->type, key, key_len, ino, parent, st->ctx);
 }
 
-int idxo_for_each_entry(struct idxo_tree *t, idxo_entry_fn fn, void *ctx)
+static idxo_noinline int idxo_for_each_entry_body(struct idxo_tree *t, idxo_entry_fn fn, void *ctx, struct idxo_node *n)
 {
-	struct idxo_node n;
 	u64 no;
 	struct idxo_foreach_state st;
 	int ret;
@@ -1637,17 +1781,16 @@ int idxo_for_each_entry(struct idxo_tree *t, idxo_entry_fn fn, void *ctx)
 	st.ctx = ctx;
 	st.type = t->super.type;
 
-	/* Leftmost leaf. */
 	no = t->super.root;
 	for (;;) {
-		ret = idxo_read_node(t, no, &n);
+		ret = idxo_read_node(t, no, n);
 		if (ret)
 			return ret;
-		if (idxo_le32(&n.kind) == IDXO_NODE_LEAF)
+		if (idxo_le32(&n->kind) == IDXO_NODE_LEAF)
 			break;
-		if (idxo_le32(&n.kind) != IDXO_NODE_INTERNAL)
+		if (idxo_le32(&n->kind) != IDXO_NODE_INTERNAL)
 			return -EBADMSG;
-		no = idxo_le64(&n.link);
+		no = idxo_le64(&n->link);
 		if (!no)
 			return -EBADMSG;
 	}
@@ -1655,16 +1798,16 @@ int idxo_for_each_entry(struct idxo_tree *t, idxo_entry_fn fn, void *ctx)
 	for (;;) {
 		u32 nk, i, off = 0;
 
-		ret = idxo_read_node(t, no, &n);
+		ret = idxo_read_node(t, no, n);
 		if (ret)
 			return ret;
-		if (idxo_le32(&n.kind) != IDXO_NODE_LEAF)
+		if (idxo_le32(&n->kind) != IDXO_NODE_LEAF)
 			return -EBADMSG;
-		nk = idxo_le32(&n.nkeys);
+		nk = idxo_le32(&n->nkeys);
 		for (i = 0; i < nk; i++) {
 			struct idxo_leaf_ent e;
 
-			ret = idxo_leaf_ent_at(&n, off, &e);
+			ret = idxo_leaf_ent_at(n, off, &e);
 			if (ret)
 				return ret;
 			off += idxo_leaf_entry_size(e.key_len);
@@ -1673,10 +1816,25 @@ int idxo_for_each_entry(struct idxo_tree *t, idxo_entry_fn fn, void *ctx)
 			if (ret)
 				return ret;
 		}
-		no = idxo_le64(&n.link);
+		no = idxo_le64(&n->link);
 		if (!no)
 			return 0;
 	}
+}
+
+int idxo_for_each_entry(struct idxo_tree *t, idxo_entry_fn fn, void *ctx)
+{
+	struct idxo_node *n;
+	int ret;
+
+	if (!t)
+		return -EINVAL;
+	n = idxo_alloc(t, sizeof(*n));
+	if (!n)
+		return -ENOMEM;
+	ret = idxo_for_each_entry_body(t, fn, ctx, n);
+	idxo_free(t, n);
+	return ret;
 }
 
 int idxo_migrate_records(struct idxo_tree *t, u32 type,
