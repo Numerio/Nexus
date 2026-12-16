@@ -14,7 +14,9 @@
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/path.h>
+#include <linux/pid_namespace.h>
 #include <linux/random.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -228,12 +230,47 @@ nexus_vref_check_open(const struct path *path, fmode_t open_mode)
 	return inode_permission(mnt_idmap(path->mnt), inode, mask | MAY_OPEN);
 }
 
+static u64
+nexus_current_team_start(void)
+{
+	return current->group_leader->start_boottime;
+}
+
+static u64
+nexus_team_start(pid_t tgid)
+{
+	struct task_struct *t;
+	u64 start = 0;
+
+	rcu_read_lock();
+	t = pid_task(find_pid_ns(tgid, &init_pid_ns), PIDTYPE_TGID);
+	if (t)
+		start = t->group_leader->start_boottime;
+	rcu_read_unlock();
+
+	return start;
+}
+
+static bool
+nexus_slot_is_current(const struct nexus_vref_slot *s)
+{
+	return s->owner_team == current->tgid
+		&& s->owner_start == nexus_current_team_start();
+}
+
 static int
 nexus_vref_add_slot_for(struct nexus_vref *entry, pid_t target_team,
 	fmode_t allowed_mode, vref_key *out_key)
 {
 	struct nexus_vref_slot *slot;
+	u64 start;
 	uint64_t key;
+
+	start = (target_team == current->tgid)
+		? nexus_current_team_start()
+		: nexus_team_start(target_team);
+	if (start == 0)
+		return -ESRCH;
 
 	slot = kzalloc(sizeof(*slot), GFP_KERNEL);
 	if (!slot)
@@ -245,6 +282,7 @@ nexus_vref_add_slot_for(struct nexus_vref *entry, pid_t target_team,
 
 	slot->key = key;
 	slot->owner_team = target_team;
+	slot->owner_start = start;
 	slot->allowed_mode = allowed_mode;
 
 	mutex_lock(&entry->slots_lock);
@@ -270,7 +308,7 @@ nexus_vref_caller_owns(struct nexus_vref *entry)
 	bool owns = false;
 	mutex_lock(&entry->slots_lock);
 	list_for_each_entry(s, &entry->slots, node) {
-		if (s->owner_team == current->tgid) {
+		if (nexus_slot_is_current(s)) {
 			owns = true;
 			break;
 		}
@@ -287,7 +325,7 @@ nexus_vref_drop_slot(struct nexus_vref *entry, vref_key key)
 
 	mutex_lock(&entry->slots_lock);
 	list_for_each_entry_safe(slot, tmp, &entry->slots, node) {
-		if (slot->key != key || slot->owner_team != current->tgid)
+		if (slot->key != key || !nexus_slot_is_current(slot))
 			continue;
 		list_del(&slot->node);
 		kfree(slot);
@@ -421,7 +459,7 @@ nexus_vref_open(struct nexus_vref_open __user *uarg)
 
 	mutex_lock(&entry->slots_lock);
 	list_for_each_entry(slot, &entry->slots, node) {
-		if (slot->key != k.key || slot->owner_team != current->tgid)
+		if (slot->key != k.key || !nexus_slot_is_current(slot))
 			continue;
 		open_mode = k.requested_mode == 0
 			? slot->allowed_mode
@@ -562,6 +600,7 @@ nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team)
 	struct nexus_vref_slot *s;
 	bool already_owns = false;
 	uint64_t key;
+	u64 tstart;
 	int ret;
 
 	if (target_team <= 0)
@@ -571,9 +610,15 @@ nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team)
 	if (entry == NULL)
 		return -ENOENT;
 
+	tstart = nexus_team_start(target_team);
+	if (tstart == 0) {
+		nexus_vref_kref_release(entry);
+		return -ESRCH;
+	}
+
 	mutex_lock(&entry->slots_lock);
 	list_for_each_entry(s, &entry->slots, node) {
-		if (s->owner_team == target_team) {
+		if (s->owner_team == target_team && s->owner_start == tstart) {
 			already_owns = true;
 			break;
 		}
