@@ -1807,6 +1807,49 @@ void nexus_nm_sb_watch_put(struct super_block *sb)
 	}
 }
 
+/* Marks pinning mnt, counted under the group lock. */
+unsigned int nexus_nm_mount_pins(struct vfsmount *mnt)
+{
+	struct fsnotify_mark *fs_mark;
+	unsigned int n = 0;
+
+	mutex_lock(&nexus_fsn_group->mark_mutex);
+	list_for_each_entry(fs_mark, &nexus_fsn_group->marks_list, g_list)
+		if (get_nexus_mark(fs_mark)->mnt == mnt)
+			n++;
+	mutex_unlock(&nexus_fsn_group->mark_mutex);
+	return n;
+}
+
+/* Unmount: end the watches on mnt, as the unmount would, and wait until
+ * their mount pins are gone. */
+void nexus_nm_release_mount(struct vfsmount *mnt)
+{
+	struct fsnotify_mark *fs_mark, **marks;
+	unsigned int n, i = 0;
+
+	n = nexus_nm_mount_pins(mnt);
+	if (!n)
+		return;
+	marks = kmalloc_array(n, sizeof(*marks), GFP_KERNEL);
+	if (!marks)
+		return;
+	mutex_lock(&nexus_fsn_group->mark_mutex);
+	list_for_each_entry(fs_mark, &nexus_fsn_group->marks_list, g_list) {
+		if (i == n || get_nexus_mark(fs_mark)->mnt != mnt)
+			continue;
+		refcount_inc(&fs_mark->refcnt);
+		marks[i++] = fs_mark;
+	}
+	mutex_unlock(&nexus_fsn_group->mark_mutex);
+	while (i--) {
+		fsnotify_destroy_mark(marks[i], nexus_fsn_group);
+		fsnotify_put_mark(marks[i]);
+	}
+	kfree(marks);
+	fsnotify_wait_marks_destroyed();
+}
+
 static void nm_sb_watch_exit(void)
 {
 	struct nm_sb_watch *w;
@@ -3734,6 +3777,10 @@ static long nexus_nm_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	case NEXUS_VREF_RELEASE:
 	case NEXUS_VREF_OPEN:
 		return nexus_vref_ioctl(cmd, arg);
+	case NEXUS_VREF_REVOKE_MOUNT:
+		return nexus_vref_revoke_mount(
+			(struct nexus_vref_revoke __user *)arg,
+			nexus_nm_mount_pins, nexus_nm_release_mount);
 	case NEXUS_QUERY_VOLUME_FLAGS:
 		return nexus_volume_ioctl_query_flags(arg);
 	case NEXUS_ATTR_DIR_OPEN:

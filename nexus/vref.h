@@ -12,6 +12,12 @@ int      nexus_vref_init(void);
 void     nexus_vref_exit(void);
 void     nexus_vref_team_exit(pid_t team);
 long     nexus_vref_ioctl(unsigned int cmd, unsigned long arg);
+/* Unmount: pins/release cover the watches on the mount. */
+struct nexus_vref_revoke;
+struct vfsmount;
+long     nexus_vref_revoke_mount(struct nexus_vref_revoke __user *uarg,
+		unsigned int (*pins)(struct vfsmount *),
+		void (*release)(struct vfsmount *));
 int32_t  nexus_vref_create_from_file(struct file *file);
 int      nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team);
 /* Pins the given path (dentry + vfsmount) for the vref's lifetime. */

@@ -63,6 +63,11 @@ struct super_block;
 bool nexus_nm_sb_watch_get(struct super_block *sb);
 void nexus_nm_sb_watch_put(struct super_block *sb);
 
+/* Watch marks pin their mount; unmount releases them. */
+struct vfsmount;
+unsigned int nexus_nm_mount_pins(struct vfsmount *mnt);
+void nexus_nm_release_mount(struct vfsmount *mnt);
+
 #endif // __KERNEL__
 
 

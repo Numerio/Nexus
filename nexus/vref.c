@@ -470,9 +470,10 @@ nexus_vref_open(struct nexus_vref_open __user *uarg)
 	}
 	mutex_unlock(&entry->slots_lock);
 
-	/* A gone node (unlinked dentry) keeps its identity but is not
-	 * readable or writable. */
-	if (ret == B_OK && !path_only && d_unlinked(entry->path.dentry))
+	/* A gone node (or one on an unmounted volume) keeps its identity but
+	 * cannot be opened. */
+	if (ret == B_OK && (entry->path.dentry == NULL
+	    || (!path_only && d_unlinked(entry->path.dentry))))
 		ret = B_ENTRY_NOT_FOUND;
 
 	if (ret == B_OK) {
@@ -694,6 +695,77 @@ nexus_vref_acquire_kernel_ref(int32_t id)
 }
 
 
+/* Unmount: vrefs on the volume keep their ids but stop pinning it. Allowed
+ * to whoever may unmount. */
+long
+nexus_vref_revoke_mount(struct nexus_vref_revoke __user *uarg,
+	unsigned int (*pins)(struct vfsmount *),
+	void (*release)(struct vfsmount *))
+{
+	struct nexus_vref_revoke k;
+	struct nexus_vref *entry;
+	struct path target, *held;
+	unsigned int n = 0, i = 0, marks;
+	bool busy;
+	int bkt, ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&k, uarg, sizeof(k)))
+		return -EFAULT;
+	ret = user_path_at(AT_FDCWD, u64_to_user_ptr(k.path), 0, &target);
+	if (ret)
+		return ret;
+	if (target.dentry != target.mnt->mnt_root) {
+		path_put(&target);
+		return -EINVAL;
+	}
+
+	marks = pins(target.mnt);
+	mutex_lock(&fd_map_lock);
+	hash_for_each(fd_hashmap, bkt, entry, node)
+		if (entry->path.mnt == target.mnt)
+			n++;
+	held = n ? kmalloc_array(n, sizeof(*held), GFP_KERNEL) : NULL;
+	if (n && !held) {
+		mutex_unlock(&fd_map_lock);
+		path_put(&target);
+		return -ENOMEM;
+	}
+	hash_for_each(fd_hashmap, bkt, entry, node) {
+		if (entry->path.mnt != target.mnt || i == n)
+			continue;
+		held[i++] = entry->path;
+		mntput(entry->path.mnt);
+	}
+	/* Only when nothing else holds it: a volume still in use keeps its
+	 * refs and watches working. */
+	n = i;
+	for (i = 0; i < marks; i++)
+		mntput(target.mnt);
+	busy = !may_umount(target.mnt);
+	for (i = 0; i < n + marks; i++)
+		mntget(target.mnt);
+	if (!busy)
+		hash_for_each(fd_hashmap, bkt, entry, node)
+			if (entry->path.mnt == target.mnt)
+				entry->path = (struct path){};
+	mutex_unlock(&fd_map_lock);
+
+	if (!busy) {
+		for (i = 0; i < n; i++)
+			path_put(&held[i]);
+		release(target.mnt);
+	}
+	kfree(held);
+	path_put(&target);
+	if (busy)
+		return -EBUSY;
+	return n + marks;
+}
+EXPORT_SYMBOL(nexus_vref_revoke_mount);
+
+
 long
 nexus_vref_ioctl(unsigned int cmd, unsigned long arg)
 {
@@ -819,7 +891,8 @@ int nexus_vrefs_show(struct seq_file *m, void *v)
 			seq_printf(m, "%d,", slot->owner_team);
 		mutex_unlock(&entry->slots_lock);
 		seq_putc(m, '\t');
-		seq_path(m, &entry->path, "\t\n");
+		if (entry->path.mnt)
+			seq_path(m, &entry->path, "\t\n");
 		seq_putc(m, '\n');
 	}
 	mutex_unlock(&fd_map_lock);

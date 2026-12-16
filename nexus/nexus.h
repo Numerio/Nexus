@@ -113,6 +113,12 @@ struct nexus_vref_open {
 #define NEXUS_VREF_RELEASE	_IOWR(NEXUS_VREF_MAGIC, 8, struct nexus_vref_op)
 #define NEXUS_VREF_OPEN		_IOWR(NEXUS_VREF_MAGIC, 9, struct nexus_vref_open)
 
+struct nexus_vref_revoke {
+	uint64_t	path;	/* user pointer to the mount point */
+};
+
+#define NEXUS_VREF_REVOKE_MOUNT	_IOW(NEXUS_VREF_MAGIC, 10, struct nexus_vref_revoke)
+
 #ifdef __KERNEL__
 typedef void (*nexus_team_notify_fn)(pid_t team);
 int  nexus_register_team_exit(nexus_team_notify_fn fn);
