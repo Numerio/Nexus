@@ -12,6 +12,7 @@ nexus/*.mod
 nexus/*.mod.c
 nexus/*.cmd
 nexus/.*.cmd
+nexus/.*.d
 nexus/Module.symvers
 nexus/modules.order
 nexus/build/
