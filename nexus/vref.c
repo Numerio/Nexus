@@ -25,13 +25,13 @@
 #include "nexus_private.h"
 #include "vref.h"
 
-static DEFINE_HASHTABLE(fd_hashmap, 10);
+static DEFINE_HASHTABLE(fd_hashmap, 14);
 static DEFINE_MUTEX(fd_map_lock);
 static DEFINE_IDA(vref_ida);
 
-#define NEXUS_VREF_SLOT_BITS	16
+#define NEXUS_VREF_SLOT_BITS	18
 #define NEXUS_VREF_MAX_SLOTS	(1 << NEXUS_VREF_SLOT_BITS)
-#define NEXUS_VREF_GEN_BITS	15
+#define NEXUS_VREF_GEN_BITS	13
 #define NEXUS_VREF_GEN_MASK	((1u << NEXUS_VREF_GEN_BITS) - 1)
 
 static uint32_t nexus_vref_slot_gen[NEXUS_VREF_MAX_SLOTS];

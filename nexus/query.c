@@ -1584,8 +1584,23 @@ struct q_member {
 	struct dentry		*dentry;	/* ref held; for the lost-access re-check */
 };
 
+/* Member vrefs come from the shared vref pool: live queries may hold at
+ * most half of it, one user at most Q_MEMBERS_PER_UID. */
+#define Q_MEMBERS_TOTAL_MAX	(1 << 17)
+#define Q_MEMBERS_PER_UID	(1 << 15)
+
+struct q_acct {
+	struct hlist_node	node;
+	kuid_t			uid;
+	unsigned int		refs;		/* under q_live_table_lock */
+	atomic_t		members;
+};
+
+static atomic_t q_members_total = ATOMIC_INIT(0);
+
 struct q_live {
 	struct hlist_node	node;
+	struct q_acct		*acct;
 	struct query_ctx	*ctx;
 	struct super_block	*sb;	/* held sb watch, or NULL */
 	struct hlist_head	members[1 << Q_MEMBER_HASH_BITS];
@@ -1606,19 +1621,28 @@ static struct q_member *q_member_find(struct q_live *ql, u64 ino)
 	return NULL;
 }
 
+static bool q_member_room(struct q_live *ql)
+{
+	return ql->member_count < Q_MEMBER_MAX
+		&& atomic_read(&q_members_total) < Q_MEMBERS_TOTAL_MAX
+		&& atomic_read(&ql->acct->members) < Q_MEMBERS_PER_UID;
+}
+
 static bool q_member_add(struct q_live *ql, u64 ino, int32_t node_vref,
 			 int32_t dir_vref, struct dentry *dentry)
 {
 	struct q_member *m;
 	struct mem_cgroup *old_memcg;
 
-	if (ql->member_count >= Q_MEMBER_MAX)
+	if (!q_member_room(ql))
 		return false;
 	old_memcg = set_active_memcg(ql->memcg);
 	m = kmalloc(sizeof(*m), GFP_KERNEL_ACCOUNT);
 	set_active_memcg(old_memcg);
 	if (!m)
 		return false;
+	atomic_inc(&q_members_total);
+	atomic_inc(&ql->acct->members);
 	m->ino = ino;
 	m->node_vref = node_vref;
 	m->dir_vref = dir_vref;
@@ -1633,12 +1657,15 @@ static void q_member_del(struct q_live *ql, struct q_member *m)
 {
 	hlist_del(&m->node);
 	ql->member_count--;
+	atomic_dec(&q_members_total);
+	atomic_dec(&ql->acct->members);
 	if (m->node_vref >= 0)
 		nexus_vref_drop_kernel_ref(m->node_vref);
 	dput(m->dentry);
 	kfree(m);
 }
 static DEFINE_HASHTABLE(q_live_table, 6);
+static DEFINE_HASHTABLE(q_acct_table, 6);	/* under q_live_table_lock */
 static DEFINE_MUTEX(q_live_table_lock);
 /* Read without the table lock: a stale zero only costs one queue slot. */
 static atomic_t q_live_count = ATOMIC_INIT(0);
@@ -1842,6 +1869,11 @@ void nexus_query_process_event(struct nexus_query_event *ev)
 				       q_event_visible(ctx, dentry) ?
 				       ev->name : NULL);
 			q_member_del(ql, m);
+		} else if (!m && now && !q_member_room(ql)
+			   && ev->opcode != B_ENTRY_CREATED
+			   && ev->opcode != B_ENTRY_MOVED) {
+			/* Arrivals still report once; others would repeat. */
+			pr_warn_ratelimited("nexus: live query over its member budget\n");
 		} else if (!m && now) {
 			node_path.mnt = ctx->root_path.mnt;
 			node_path.dentry = dentry;
@@ -1887,6 +1919,7 @@ out_iput:
 static int q_live_register(struct query_ctx *ctx, struct q_live **out)
 {
 	struct q_live *ql, *it;
+	struct q_acct *acct, *a, *fresh;
 	struct super_block *sb = ctx->root_path.dentry->d_sb;
 	unsigned int per_uid = 0;
 	int bkt;
@@ -1894,6 +1927,11 @@ static int q_live_register(struct query_ctx *ctx, struct q_live **out)
 	ql = kzalloc(sizeof(*ql), GFP_KERNEL_ACCOUNT);
 	if (!ql)
 		return -ENOMEM;
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh) {
+		kfree(ql);
+		return -ENOMEM;
+	}
 	ql->ctx = ctx;
 	ql->uid = ctx->cred->euid;
 	ql->memcg = get_mem_cgroup_from_mm(current->mm);
@@ -1901,6 +1939,7 @@ static int q_live_register(struct query_ctx *ctx, struct q_live **out)
 	/* The pinned root path keeps the sb alive until unregister. */
 	if (!nexus_nm_sb_watch_get(sb)) {
 		mem_cgroup_put(ql->memcg);
+		kfree(fresh);
 		kfree(ql);
 		return -ENOMEM;
 	}
@@ -1915,13 +1954,30 @@ static int q_live_register(struct query_ctx *ctx, struct q_live **out)
 		mutex_unlock(&q_live_table_lock);
 		nexus_nm_sb_watch_put(sb);
 		mem_cgroup_put(ql->memcg);
+		kfree(fresh);
 		kfree(ql);
 		return -EMFILE;
 	}
+	acct = NULL;
+	hash_for_each_possible(q_acct_table, a, node, __kuid_val(ql->uid))
+		if (uid_eq(a->uid, ql->uid)) {
+			acct = a;
+			break;
+		}
+	if (!acct) {
+		acct = fresh;
+		fresh = NULL;
+		acct->uid = ql->uid;
+		atomic_set(&acct->members, 0);
+		hash_add(q_acct_table, &acct->node, __kuid_val(ql->uid));
+	}
+	acct->refs++;
+	ql->acct = acct;
 	hash_add(q_live_table, &ql->node, (unsigned long)ctx);
 	atomic_inc(&q_live_count);
 	mutex_unlock(&q_live_table_lock);
 
+	kfree(fresh);
 	ctx->is_live = true;
 	*out = ql;
 	return 0;
@@ -1940,7 +1996,7 @@ static void q_live_seed(struct query_ctx *ctx, struct q_live *ql)
 				  .dentry = r->dentry };
 		int32_t v;
 
-		if (ql->member_count >= Q_MEMBER_MAX)
+		if (!q_member_room(ql))
 			break;
 		v = nexus_vref_create_from_path(&p,
 			q_vref_mode(ctx->idmap, r->dentry));
@@ -1971,6 +2027,12 @@ static void q_live_unregister(struct q_live *ql)
 		while (!hlist_empty(&ql->members[b]))
 			q_member_del(ql, hlist_entry(ql->members[b].first,
 					struct q_member, node));
+	mutex_lock(&q_live_table_lock);
+	if (--ql->acct->refs == 0) {
+		hash_del(&ql->acct->node);
+		kfree(ql->acct);
+	}
+	mutex_unlock(&q_live_table_lock);
 	if (ql->sb)
 		nexus_nm_sb_watch_put(ql->sb);
 	mem_cgroup_put(ql->memcg);
