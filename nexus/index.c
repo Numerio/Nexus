@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Dario Casalinuovo
  */
 
-#include <linux/kernel.h>
+#include <linux//kernel.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/file.h>
@@ -558,9 +558,12 @@ static int idx_find_marker(const char *uuid, const char *name,
 	char dir[IDX_PATH_MAX];
 	char path[IDX_PATH_MAX];
 	int ret;
+	/* Callers may hold the store creds; the real cred is the caller. */
+	const struct cred *rc = current_real_cred();
+	__u32 uid = from_kuid(&init_user_ns, rc->fsuid);
 
-	if (!idx_caller_is_admin()) {
-		ret = build_own_dir_path(uuid, dir, sizeof(dir));
+	if (uid != 0 && !cap_raised(rc->cap_effective, CAP_SYS_ADMIN)) {
+		ret = build_user_dir_path(uuid, uid, dir, sizeof(dir));
 		if (ret)
 			return ret;
 		ret = build_marker_path(dir, name, path, sizeof(path));
@@ -874,15 +877,23 @@ static const struct file_operations idx_dir_fops = {
 
 static struct file *idx_open_dir(const char *dir)
 {
+	const struct cred *old;
+	struct cred *c = idx_store_creds(&old);
 	struct path p;
 	struct file *f;
 	int ret;
 
+	if (!c)
+		return ERR_PTR(-ENOMEM);
+
 	ret = kern_path(dir, LOOKUP_DIRECTORY, &p);
-	if (ret)
+	if (ret) {
+		idx_store_creds_put(c, old);
 		return ret == -ENOENT ? NULL : ERR_PTR(ret);
-	f = dentry_open(&p, O_RDONLY | O_DIRECTORY, current_cred());
+	}
+	f = dentry_open(&p, O_RDONLY | O_DIRECTORY, c);
 	path_put(&p);
+	idx_store_creds_put(c, old);
 	return f;
 }
 
@@ -1099,6 +1110,8 @@ long nexus_index_ioctl_stat(unsigned long arg)
 	struct kstat kst;
 	__u32 le_val;
 	ssize_t xret;
+	struct cred *c;
+	const struct cred *old;
 	int ret;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
@@ -1118,13 +1131,18 @@ long nexus_index_ioctl_stat(unsigned long arg)
 	if (ret)
 		goto out_fput;
 
+	c = idx_store_creds(&old);
+	if (!c) {
+		ret = -ENOMEM;
+		goto out_fput;
+	}
 	ret = idx_migrate_volume(uuid);
 	if (ret)
-		goto out_fput;
+		goto out_creds;
 
 	ret = idx_find_marker(uuid, req.name, &mpath);
 	if (ret)
-		goto out_fput;
+		goto out_creds;
 
 	xret = vfs_getxattr(&nop_mnt_idmap, mpath.dentry, IDX_XATTR_TYPE,
 			    &le_val, sizeof(le_val));
@@ -1161,6 +1179,8 @@ long nexus_index_ioctl_stat(unsigned long arg)
 
 out_path:
 	path_put(&mpath);
+out_creds:
+	idx_store_creds_put(c, old);
 out_fput:
 	fput(target_file);
 	return ret;
