@@ -266,6 +266,10 @@ enum nm_check_kind {
 	/* MAY_READ|MAY_EXEC on check_dir: entry created/removed/moved in
 	 * that directory. */
 	NM_CHK_DIR_READ,
+	/* Move naming both dirs: listener must read check_dir and check_node. */
+	NM_CHK_DIR_READ_PAIR,
+	/* Its fallback: readable check_dir, unreadable (or NULL) check_node. */
+	NM_CHK_DIR_READ_ALONE,
 	/* MAY_EXEC along the path to check_node: stat/attr changed. */
 	NM_CHK_REACHABLE,
 };
@@ -575,21 +579,6 @@ static void queue_notification_checked(struct kmsg_builder *msg,
 	}
 }
 
-/* Worker-side per-directory visibility cache, valid within one drain
- * batch. The worker is single-threaded (max_active 1). */
-static struct dentry *nm_chk_cache_dir;
-static const struct cred *nm_chk_cache_cred;
-static bool nm_chk_cache_ok;
-
-static void nm_chk_cache_reset(void)
-{
-	if (nm_chk_cache_dir != NULL) {
-		dput(nm_chk_cache_dir);
-		nm_chk_cache_dir = NULL;
-	}
-	nm_chk_cache_cred = NULL;
-}
-
 /* A notification with no listener cred is never delivered: every
  * queued event comes from a listener captured at START_WATCHING. */
 static bool nm_dispatch_check(struct deferred_notification *notif)
@@ -605,26 +594,32 @@ static bool nm_dispatch_check(struct deferred_notification *notif)
 	if (notif->check_kind == NM_CHK_DIR_READ) {
 		if (notif->check_dir == NULL)
 			return false;
-		if (nm_chk_cache_dir == notif->check_dir
-		    && nm_chk_cache_cred == notif->cred)
-			return nm_chk_cache_ok;
-	} else if (notif->check_node == NULL) {
+	} else if (notif->check_kind == NM_CHK_REACHABLE) {
+		if (notif->check_node == NULL)
+			return false;
+	} else if (notif->check_dir == NULL) {
 		return false;
 	}
 
 	old = override_creds(notif->cred);
-	if (notif->check_kind == NM_CHK_DIR_READ)
+	switch (notif->check_kind) {
+	case NM_CHK_DIR_READ_PAIR:
+		ok = nm_cred_can_read_dir(notif->idmap, notif->check_dir)
+			&& nm_cred_can_read_dir(notif->idmap, notif->check_node);
+		break;
+	case NM_CHK_DIR_READ_ALONE:
+		ok = nm_cred_can_read_dir(notif->idmap, notif->check_dir)
+			&& !nm_cred_can_read_dir(notif->idmap, notif->check_node);
+		break;
+	case NM_CHK_DIR_READ:
 		ok = nm_cred_can_read_dir(notif->idmap, notif->check_dir);
-	else
+		break;
+	default:
 		ok = nm_cred_reachable(notif->idmap, notif->check_node);
+		break;
+	}
 	revert_creds(old);
 
-	if (notif->check_kind == NM_CHK_DIR_READ) {
-		nm_chk_cache_reset();
-		nm_chk_cache_dir = dget(notif->check_dir);
-		nm_chk_cache_cred = notif->cred;
-		nm_chk_cache_ok = ok;
-	}
 	return ok;
 }
 
@@ -713,8 +708,6 @@ static void nm_dispatch_work(struct work_struct *w)
 			nm_vref_drop_op);
 		nm_notif_release(notif);
 	}
-
-	nm_chk_cache_reset();
 
 	for (;;) {
 		spin_lock_irqsave(&nm_dispatch_lock, flags);
