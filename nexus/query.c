@@ -1570,7 +1570,7 @@ static void q_send_live(struct query_ctx *ctx, u32 opcode,
  * charged to the opener's memcg. */
 #define Q_MEMBER_MAX		(1 << 16)
 /* Open live queries: per opener uid and overall. */
-#define Q_LIVE_PER_UID_MAX	32
+#define Q_LIVE_PER_UID_MAX	256
 #define Q_LIVE_MAX		1024
 /* Members examined per directory-attr event by q_recheck_under. */
 #define Q_RECHECK_BUDGET	4096
@@ -2331,11 +2331,16 @@ long nexus_query_ioctl_open(unsigned long arg)
 	/* Register before enumerating so no event is missed. */
 	if (ctx->is_live) {
 		ret = q_live_register(ctx, &live);
-		if (ret) {
+		if (ret == -EMFILE) {
+			/* Over the live cap: results still, no updates. */
+			ctx->is_live = false;
+			live = NULL;
+		} else if (ret) {
 			ctx->is_live = false;
 			goto out_free;
+		} else {
+			ctx->live = live;
 		}
-		ctx->live = live;
 	}
 
 	/* Index path first; the brisk walk stays the fallback. */
