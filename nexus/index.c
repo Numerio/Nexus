@@ -671,8 +671,9 @@ static int idx_data_attach(struct inode *inode, const char *uuid,
 	if (ret == 0) {
 		path_put(&p);
 		ret = idx_read_entry_type(entry, &have);
+		/* Same answer as an existing name: no cross-user type oracle. */
 		if (!ret && have != type)
-			ret = -EINVAL;
+			ret = -EEXIST;
 		goto out;
 	}
 	if (ret != -ENOENT)
