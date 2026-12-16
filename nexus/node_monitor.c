@@ -36,12 +36,10 @@ extern struct hlist_head nexus_teams;
 #include "volume.h"
 #include "fs_caps.h"
 
-/* Compat shapes for the FSNOTIFY_EVENT_XATTR payload (kernel patch 0001,
- * "fsnotify: plumb xattr name and op into FS_ATTRIB events"). On kernels
- * without it fsnotify never produces this data_type: the new branches are
- * dead code and behaviour stays bit-identical to unpatched. */
+/* Compat shapes for the FSNOTIFY_EVENT_XATTR payload (kernel patch 0001).
+ * Without the patch the new branches are dead code. */
 #ifndef FSNOTIFY_EVENT_XATTR
-#define FSNOTIFY_EVENT_XATTR 4
+#define FSNOTIFY_EVENT_XATTR (-1)
 enum fsnotify_xattr_op {
 	FSNOTIFY_XATTR_SET = 1,
 	FSNOTIFY_XATTR_REMOVE = 2,
@@ -56,9 +54,8 @@ struct fsnotify_xattr_event {
 #define FSNOTIFY_MARK_FLAG_WANT_XATTR 0x00000100
 #endif
 
-/* Per-CPU depth bracketed around attribute.c's ioctl writes: the fsnotify
- * FS_ATTRIB callback uses it to skip self-writes, which already produce one
- * precise B_ATTR_CHANGED through nexus_nm_notify_xattr. */
+/* Per-CPU depth around attribute.c's ioctl writes, so the FS_ATTRIB
+ * callback skips self-writes. */
 static DEFINE_PER_CPU(int, nexus_nm_ioctl_notify_depth);
 
 void nexus_nm_begin_ioctl_notify(void)
@@ -512,9 +509,7 @@ static struct workqueue_struct *nm_dispatch_wq;
 static void nm_dispatch_work(struct work_struct *w);
 static DECLARE_WORK(nm_dispatch_work_item, nm_dispatch_work);
 
-/* Deferred live-query events share the dispatch work item. The
- * fsnotify callback only pins the dentry and enqueues; predicate
- * evaluation and vref minting happen on the worker. */
+/* Deferred live-query events share the dispatch work item. */
 struct nm_query_item {
 	struct list_head		list;
 	struct nexus_query_event	ev;
@@ -633,10 +628,10 @@ static bool nm_dispatch_check(struct deferred_notification *notif)
 	return ok;
 }
 
-/* Enqueue one live-query event. Atomic-context safe: one bounded
- * allocation plus a dentry ref; never sleeps, never walks listeners. */
+/* Enqueue one live-query event. Atomic-safe, never sleeps. */
 static void nm_queue_query_event(u32 opcode, dev_t device,
-	struct dentry *dentry, struct inode *inode, const char *name)
+	struct dentry *dentry, struct inode *inode, const char *name,
+	bool leaving)
 {
 	struct nm_query_item *item;
 	unsigned long flags;
@@ -652,6 +647,7 @@ static void nm_queue_query_event(u32 opcode, dev_t device,
 	}
 
 	item->ev.opcode = opcode;
+	item->ev.leaving = leaving;
 	item->ev.device = device;
 	item->ev.dentry = dentry ? dget(dentry) : NULL;
 	item->ev.inode = inode;
@@ -781,29 +777,13 @@ static void listener_snaps_free(struct listener_snapshot *snap, int count)
 	kfree(snap);
 }
 
-/* Synchronous send used by the attr path
- * (nexus_nm_notify_xattr -> notify_attr_changed).  Atomic callers of
- * nexus_nm_notify_xattr are deferred to the dispatch workqueue, so a
- * blocking port write is never issued from atomic context. */
-static void send_to_listener(struct nexus_listener *listener,
-	struct kmsg_builder *msg)
-{
-	nm_dbg_msg("send_to_listener: port=%d token=%u size=%zu\n",
-		listener->port, listener->token, msg->size);
-
-	kmsg_finalize(msg, listener->port, listener->token);
-
-#if NEXUS_NM_DEBUG
-	atomic_inc(&stat_messages);
-#endif
-
-	nm_grant_vrefs_in_kmsg(msg->buffer, msg->size,
-		nexus_port_team_of(listener->port));
-	nexus_write_port(listener->port, B_NODE_MONITOR, msg->buffer, msg->size);
-}
-
-static void notify_attr_changed(struct nexus_listener *listener, dev_t device,
-	int32_t node_vref_id, int32_t dir_vref_id, const char *attr, int cause)
+/* Attribute events join the dispatch queue like every other event, so the
+ * worker applies the listener-cred reachability check before the port
+ * write. node NULL leaves the check at NM_CHK_NONE (still needs a cred). */
+static void notify_attr_changed(struct nexus_listener *listener,
+	const struct cred *cred, struct mnt_idmap *idmap,
+	struct dentry *node, dev_t device, int32_t node_vref_id,
+	int32_t dir_vref_id, const char *attr, int cause)
 {
 	char buf[KMSG_BUFFER_SIZE];
 	struct kmsg_builder msg;
@@ -825,7 +805,9 @@ static void notify_attr_changed(struct nexus_listener *listener, dev_t device,
 	if (attr && attr[0])
 		kmsg_add_string(&msg, "attr", attr);
 	kmsg_add_int32(&msg, "cause", cause);
-	send_to_listener(listener, &msg);
+	queue_notification_checked(&msg, listener->port, listener->token,
+		cred, idmap, node ? NM_CHK_REACHABLE : NM_CHK_NONE, NULL,
+		node);
 }
 
 static struct pending_move *find_pending_move(uint32_t cookie)
@@ -1539,6 +1521,7 @@ static void nm_handle_rename(struct fsnotify_group *group,
 						| B_WATCH_DIRECTORY
 						| B_WATCH_CHILDREN)))
 					continue;
+				/* No source dentry held here. */
 				nm_queue_move_out(mark->device, from_vref,
 					old_name, mark->vref_id, new_name,
 					child_vref, snap[i].port,
@@ -1591,6 +1574,252 @@ static void nm_queue_child_stat(const struct listener_snapshot *s,
 		s->idmap, NM_CHK_DIR_READ, parent, NULL);
 }
 
+/* Live queries watch the whole volume through one sb mark per superblock,
+ * in its own group so nexus_handle_event never sees a foreign mark. */
+#define NM_SB_MASK (FS_CREATE | FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO \
+	| FS_ATTRIB | FS_CLOSE_WRITE | FS_EVENT_ON_CHILD)
+
+struct nm_sb_watch {
+	struct list_head	list;
+	struct super_block	*sb;
+	int			refs;
+	bool			listed;
+	struct rcu_head		rcu;
+	struct fsnotify_mark	fs_mark;
+};
+
+static struct fsnotify_group *nm_sb_group;
+static LIST_HEAD(nm_sb_watches);
+/* nm_sb_lock serializes get/put/exit and is held across fsnotify_add_mark.
+ * nm_sb_list_lock guards the list and ->listed, and is the only lock
+ * freeing_mark takes, so it is never held across a fsnotify call. */
+static DEFINE_MUTEX(nm_sb_lock);
+static DEFINE_SPINLOCK(nm_sb_list_lock);
+
+/* True once the sb mark is attached; read under RCU. */
+static bool nm_sb_watched(struct super_block *sb)
+{
+	struct nm_sb_watch *w;
+	bool found = false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(w, &nm_sb_watches, list) {
+		if (w->sb == sb) {
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+static u32 nm_query_opcode(u32 mask, const char *xattr_name)
+{
+	if (mask & FS_CREATE)
+		return B_ENTRY_CREATED;
+	if (mask & FS_DELETE)
+		return B_ENTRY_REMOVED;
+	if (mask & (FS_MOVED_FROM | FS_MOVED_TO | FS_MOVE_SELF))
+		return B_ENTRY_MOVED;
+	if (mask & FS_ATTRIB) {
+		/* An xattr-context FS_ATTRIB becomes a precise B_ATTR_CHANGED. */
+		if (xattr_name && xattr_name[0])
+			return B_ATTR_CHANGED;
+		return B_STAT_CHANGED;
+	}
+	/* One event per writer close, not per write(). */
+	if (mask & FS_CLOSE_WRITE)
+		return B_STAT_CHANGED;
+	return 0;
+}
+
+/* Atomic context: reference and enqueue only. */
+static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
+	const void *data, int data_type, struct inode *dir,
+	const struct qstr *file_name, u32 cookie,
+	struct fsnotify_iter_info *iter_info)
+{
+	struct inode *inode = NULL;
+	struct dentry *ev_dentry = NULL;
+	const char *xattr_name = NULL;
+	const char *name = "";
+	u32 qop;
+
+	if (!nexus_query_have_live())
+		return 0;
+
+	if (data_type == FSNOTIFY_EVENT_XATTR) {
+		const struct fsnotify_xattr_event *xi = data;
+
+		if (xi && xi->inode) {
+			inode = xi->inode;
+			xattr_name = xi->name;
+		}
+	} else if (data) {
+		inode = fsnotify_data_inode(data, data_type);
+		ev_dentry = fsnotify_data_dentry(data, data_type);
+	}
+	if (!inode || !mask)
+		return 0;
+
+	if (file_name)
+		name = file_name->name;
+
+	if (mask & (FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO))
+		nexus_index_mark_dirty(inode);
+	else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]
+		 && !*this_cpu_ptr(&nexus_nm_ioctl_notify_depth))
+		nexus_index_mark_dirty(inode);
+
+	qop = nm_query_opcode(mask, xattr_name);
+	if (qop)
+		nm_queue_query_event(qop, inode->i_sb->s_dev, ev_dentry, inode,
+			(xattr_name && xattr_name[0])
+				? nexus_xattr_userspace_name(xattr_name)
+				: (name && name[0] ? name : NULL),
+			mask & (FS_DELETE | FS_MOVED_FROM));
+	return 0;
+}
+
+/* Runs on every mark teardown, including umount. */
+static void nm_sb_freeing_mark(struct fsnotify_mark *mark,
+	struct fsnotify_group *group)
+{
+	struct nm_sb_watch *w = container_of(mark, struct nm_sb_watch,
+		fs_mark);
+
+	spin_lock(&nm_sb_list_lock);
+	if (w->listed) {
+		w->listed = false;
+		list_del_rcu(&w->list);
+	}
+	spin_unlock(&nm_sb_list_lock);
+	fsnotify_put_mark(mark);
+}
+
+static void nm_sb_free_rcu(struct rcu_head *head)
+{
+	kfree(container_of(head, struct nm_sb_watch, rcu));
+}
+
+static void nm_sb_free_mark(struct fsnotify_mark *mark)
+{
+	struct nm_sb_watch *w = container_of(mark, struct nm_sb_watch,
+		fs_mark);
+
+	call_rcu(&w->rcu, nm_sb_free_rcu);
+}
+
+static const struct fsnotify_ops nm_sb_ops = {
+	.handle_event = nm_sb_handle_event,
+	.freeing_mark = nm_sb_freeing_mark,
+	.free_mark = nm_sb_free_mark,
+};
+
+/* Take a watch reference on sb; true when held (pair with _put). */
+bool nexus_nm_sb_watch_get(struct super_block *sb)
+{
+	struct nm_sb_watch *w;
+	bool ok = false;
+
+	if (!nm_sb_group || !sb)
+		return false;
+
+	mutex_lock(&nm_sb_lock);
+	spin_lock(&nm_sb_list_lock);
+	list_for_each_entry(w, &nm_sb_watches, list) {
+		if (w->sb == sb) {
+			w->refs++;
+			spin_unlock(&nm_sb_list_lock);
+			ok = true;
+			goto out;
+		}
+	}
+	spin_unlock(&nm_sb_list_lock);
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		goto out;
+	fsnotify_init_mark(&w->fs_mark, nm_sb_group);
+	w->fs_mark.mask = NM_SB_MASK;
+	w->sb = sb;
+	w->refs = 1;
+	w->listed = true;
+	spin_lock(&nm_sb_list_lock);
+	list_add_tail_rcu(&w->list, &nm_sb_watches);
+	spin_unlock(&nm_sb_list_lock);
+	/* Listed first: the mark is live as soon as add succeeds. */
+	if (fsnotify_add_mark(&w->fs_mark, sb, FSNOTIFY_OBJ_TYPE_SB, 0)) {
+		spin_lock(&nm_sb_list_lock);
+		if (w->listed) {
+			w->listed = false;
+			list_del_rcu(&w->list);
+		}
+		spin_unlock(&nm_sb_list_lock);
+		fsnotify_put_mark(&w->fs_mark);
+		goto out;
+	}
+	ok = true;
+out:
+	mutex_unlock(&nm_sb_lock);
+	return ok;
+}
+
+void nexus_nm_sb_watch_put(struct super_block *sb)
+{
+	struct nm_sb_watch *w, *found = NULL;
+
+	mutex_lock(&nm_sb_lock);
+	spin_lock(&nm_sb_list_lock);
+	list_for_each_entry(w, &nm_sb_watches, list) {
+		if (w->sb != sb)
+			continue;
+		if (--w->refs == 0) {
+			found = w;
+			w->listed = false;
+			list_del_rcu(&w->list);
+			refcount_inc(&w->fs_mark.refcnt);
+		}
+		break;
+	}
+	spin_unlock(&nm_sb_list_lock);
+	mutex_unlock(&nm_sb_lock);
+
+	if (found) {
+		fsnotify_destroy_mark(&found->fs_mark, nm_sb_group);
+		fsnotify_put_mark(&found->fs_mark);
+	}
+}
+
+static void nm_sb_watch_exit(void)
+{
+	struct nm_sb_watch *w;
+
+	if (!nm_sb_group)
+		return;
+	for (;;) {
+		mutex_lock(&nm_sb_lock);
+		spin_lock(&nm_sb_list_lock);
+		w = list_first_entry_or_null(&nm_sb_watches,
+			struct nm_sb_watch, list);
+		if (w) {
+			w->listed = false;
+			list_del_rcu(&w->list);
+			refcount_inc(&w->fs_mark.refcnt);
+		}
+		spin_unlock(&nm_sb_list_lock);
+		mutex_unlock(&nm_sb_lock);
+		if (!w)
+			break;
+		fsnotify_destroy_mark(&w->fs_mark, nm_sb_group);
+		fsnotify_put_mark(&w->fs_mark);
+	}
+	fsnotify_wait_marks_destroyed();
+	fsnotify_put_group(nm_sb_group);
+	nm_sb_group = NULL;
+	rcu_barrier();
+}
+
 static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	const void *data, int data_type, struct inode *dir,
 	const struct qstr *file_name, uint32_t cookie,
@@ -1605,8 +1834,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	struct dentry *ev_dentry = NULL;
 	struct vfsmount *ev_mnt = NULL;
 	const char *name;
-	/* Set only when the kernel carries the FSNOTIFY_EVENT_XATTR payload
-	 * (kernel patch 0001); NULL on unpatched kernels. */
+	/* NULL on kernels without kernel patch 0001. */
 	const char *xattr_name = NULL;
 	u32 xattr_op = 0;
 	dev_t device;
@@ -1665,33 +1893,24 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	if (!mask)
 		return 0;
 
-	/* Live queries: defer to the dispatch worker. The fsnotify
-	 * callback is atomic and predicate evaluation may sleep. */
-	{
-		u32 qop = 0;
+	/* Foreign deletes, moves and xattr writes bypass the index update
+	 * path: flag the indexes stale. */
+	if (mask & (FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO))
+		nexus_index_mark_dirty(inode);
+	else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]
+		 && !*this_cpu_ptr(&nexus_nm_ioctl_notify_depth))
+		nexus_index_mark_dirty(inode);
 
-		if (mask & FS_CREATE)
-			qop = B_ENTRY_CREATED;
-		else if (mask & FS_DELETE)
-			qop = B_ENTRY_REMOVED;
-		else if (mask & (FS_MOVED_FROM | FS_MOVED_TO | FS_MOVE_SELF))
-			qop = B_ENTRY_MOVED;
-		else if (mask & FS_ATTRIB) {
-			/* An xattr-context FS_ATTRIB upgrades the coarse
-			 * B_STAT_CHANGED to a precise B_ATTR_CHANGED so live-
-			 * query name filtering is exact for foreign writers;
-			 * chmod/chown/utime (no payload) keeps today's shape. */
-			if (xattr_name && xattr_name[0])
-				qop = B_ATTR_CHANGED;
-			else
-				qop = B_STAT_CHANGED;
-		}
+	/* Live queries run on the dispatch worker, this callback is atomic. */
+	if (!nm_sb_watched(inode->i_sb)) {
+		u32 qop = nm_query_opcode(mask, xattr_name);
 
 		if (qop)
 			nm_queue_query_event(qop, device, ev_dentry, inode,
 				(xattr_name && xattr_name[0])
 					? nexus_xattr_userspace_name(xattr_name)
-					: (name && name[0] ? name : NULL));
+					: (name && name[0] ? name : NULL),
+				mask & (FS_DELETE | FS_MOVED_FROM));
 	}
 
 	if (mask & FS_RENAME) {
@@ -2281,12 +2500,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
-			/* FS_ATTRIB with B_WATCH_ATTR, foreign writers only:
-			 * the payload (kernel patch 0001) carries the name;
-			 * SET maps to B_ATTR_CAUSE_CHANGED (existence is not
-			 * knowable without getxattr), REMOVE to REMOVED. Self-
-			 * writes are skipped: the ioctl path already emitted
-			 * its precise event. Unpatched kernels never enter. */
+			/* Foreign FS_ATTRIB writers only: the payload names the attribute.
+			 * SET is B_ATTR_CAUSE_CHANGED (existence is unknowable), REMOVE is
+			 * REMOVED. */
 			if ((mask & FS_ATTRIB) && (lflags & B_WATCH_ATTR)
 			    && xattr_name && xattr_name[0]
 			    && !*this_cpu_ptr(&nexus_nm_ioctl_notify_depth)) {
@@ -2783,8 +2999,7 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 	}
 
 	fsnotify_init_mark(&mark->fs_mark, nexus_fsn_group);
-	/* Opt in to the FSNOTIFY_EVENT_XATTR payload (kernel patch 0001);
-	 * the bit is inert on kernels without it. */
+	/* Opt in to the FSNOTIFY_EVENT_XATTR payload (inert without it). */
 	mark->fs_mark.flags |= FSNOTIFY_MARK_FLAG_WANT_XATTR;
 	INIT_LIST_HEAD(&mark->listeners);
 	INIT_LIST_HEAD(&mark->children_vrefs);
@@ -2991,16 +3206,18 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 	listener->idmap = mnt_idmap(file->f_path.mnt);
 
 	// Acquire the userspace-supplied vref id rather than re-mint via
-	// nexus_vref_create_from_file (exportfs_encode_fh + GFP_KERNEL alloc).
+	// nexus_vref_create_from_file (exportfs_encode_fh + GFP_KERNEL alloc),
+	// but only when it pins the watched inode.
 	if (mark->vref_id < 0 && req.vref_id >= 0) {
-		if (nexus_vref_acquire_kernel_ref(req.vref_id)) {
+		if (nm_vref_pins_inode(req.vref_id, inode)
+				&& nexus_vref_acquire_kernel_ref(req.vref_id)) {
 			mark->vref_id = req.vref_id;
 			nm_dbg("nexus_start_watching: acquired userspace vref_id=%d "
 				"for ino=%lu\n",
 				req.vref_id, (unsigned long)inode->i_ino);
 		} else {
-			nm_warn("nexus_start_watching: vref_id=%d not found in cache\n",
-				req.vref_id);
+			nm_warn("nexus_start_watching: vref_id=%d not adopted for ino=%lu\n",
+				req.vref_id, (unsigned long)inode->i_ino);
 		}
 	}
 
@@ -3731,15 +3948,20 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 	}
 	spin_unlock_irqrestore(&mark->lock, flags);
 
+	/* One alias for the whole batch; queue_notification_checked takes
+	 * its own ref for the queued message. */
+	struct dentry *node = d_find_alias(inode);
+
 	for (i = 0; i < snap_count; i++) {
 		struct nexus_listener tmp_listener = {
 			.port  = snap[i].port,
 			.token = snap[i].token,
 			.flags = snap[i].flags,
 		};
-		notify_attr_changed(&tmp_listener, device,
-			node_vref_id, -1, stripped_name, cause);
+		notify_attr_changed(&tmp_listener, snap[i].cred, snap[i].idmap,
+			node, device, node_vref_id, -1, stripped_name, cause);
 	}
+	dput(node);
 	listener_snaps_free(snap, snap_count);
 
 	nm_xattr_notify_parent(inode, stripped_name, cause, mark);
@@ -3872,6 +4094,13 @@ static int __init nexus_node_monitor_init(void)
 		return PTR_ERR(nexus_fsn_group);
 	}
 
+	nm_sb_group = fsnotify_alloc_group(&nm_sb_ops, 0);
+	if (IS_ERR(nm_sb_group)) {
+		nm_warn("sb group allocation failed; live queries use "
+			"inode marks only\n");
+		nm_sb_group = NULL;
+	}
+
 	if (nexus_register_team_exit(node_monitor_team_exit) < 0)
 		nm_warn("team-exit callback registration failed; "
 			"listeners from crashed teams will accumulate\n");
@@ -3895,6 +4124,7 @@ static int __init nexus_node_monitor_init(void)
 		nexus_attr_exit();
 		nexus_query_exit();
 		nexus_volume_exit();
+		nm_sb_watch_exit();
 		fsnotify_put_group(nexus_fsn_group);
 		destroy_workqueue(nm_dispatch_wq);
 		nm_dispatch_wq = NULL;
@@ -3911,6 +4141,7 @@ static void __exit nexus_node_monitor_exit(void)
 	struct workqueue_struct *wq;
 	struct deferred_notification *notif, *tnotif;
 	unsigned long flags;
+	LIST_HEAD(qdrain);
 
 	nm_info("unloading\n");
 
@@ -3935,6 +4166,7 @@ static void __exit nexus_node_monitor_exit(void)
 	nexus_attr_exit();
 	nexus_query_exit();
 	nexus_volume_exit();
+	nm_sb_watch_exit();
 
 	// Deregister miscdev first so no new ioctls land while we tear down.
 	nm_info("teardown step=misc_deregister\n");
@@ -3956,18 +4188,20 @@ static void __exit nexus_node_monitor_exit(void)
 		list_del(&notif->list);
 		kfree(notif);
 	}
+	/* dput/iput may sleep: detach under the lock, drop after it. */
+	list_splice_init(&nm_query_queue, &qdrain);
+	nm_query_depth = 0;
+	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
 	{
 		struct nm_query_item *qitem, *tqitem;
 
-		list_for_each_entry_safe(qitem, tqitem, &nm_query_queue, list) {
+		list_for_each_entry_safe(qitem, tqitem, &qdrain, list) {
 			list_del(&qitem->list);
 			dput(qitem->ev.dentry);
 			iput(qitem->ev.inode);
 			kfree(qitem);
 		}
-		nm_query_depth = 0;
 	}
-	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
 
 	// destroy_group isn't exported on 6.12. After misc_deregister no new
 	// ioctls can create marks; put_group runs the final destroy when

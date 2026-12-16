@@ -518,6 +518,9 @@ struct nexus_query_open {
 	uint32_t  flags;
 	int32_t  port;
 	int32_t  token;
+	/* Volume identity: 0 trusts the fd; otherwise it must match the
+	 * superblock behind target_fd. */
+	uint64_t  device;
 };
 
 #define NEXUS_INDEX_DIR_OPEN  _IOWR('F', 20, struct nexus_index_dir_open)

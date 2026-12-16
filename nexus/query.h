@@ -13,12 +13,11 @@
 struct dentry;
 struct inode;
 
-/* One deferred fsnotify event for the live-query fan-out; owned by
- * the dispatch queue item until process_event returns. Either the
- * dentry or the ihold'd inode is set; the worker resolves an inode
- * to an alias dentry when the event payload carried no dentry. */
+/* One deferred fsnotify event for the live-query fan-out. Either the
+ * dentry or the ihold'd inode is set. */
 struct nexus_query_event {
 	u32		opcode;
+	bool		leaving;	/* delete or move-from side */
 	dev_t		device;
 	struct dentry	*dentry;
 	struct inode	*inode;
@@ -29,8 +28,7 @@ int  nexus_query_init(void);
 void nexus_query_exit(void);
 long nexus_query_ioctl_open(unsigned long arg);
 
-/* True while at least one live query is registered; the fsnotify
- * path bails out before allocating an event when this is false. */
+/* True while a live query is registered. */
 bool nexus_query_have_live(void);
 
 /* Evaluate one deferred event against every registered live query.

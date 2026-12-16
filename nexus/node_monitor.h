@@ -58,6 +58,11 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause);
 void nexus_nm_begin_ioctl_notify(void);
 void nexus_nm_end_ioctl_notify(void);
 
+/* Volume-wide sb mark feeding live queries; refcounted per superblock. */
+struct super_block;
+bool nexus_nm_sb_watch_get(struct super_block *sb);
+void nexus_nm_sb_watch_put(struct super_block *sb);
+
 #endif // __KERNEL__
 
 
