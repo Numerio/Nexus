@@ -1542,9 +1542,11 @@ static void q_send_live(struct query_ctx *ctx, u32 opcode,
 	if (node_vref < 0 || dir_vref < 0)
 		return;
 
+	/* Over the owner's vref budget: nothing it could open, so no event. */
 	team = nexus_port_team_of(ctx->port);
-	nexus_vref_grant_slot_for_id(dir_vref, team);
-	nexus_vref_grant_slot_for_id(node_vref, team);
+	if (nexus_vref_grant_slot_for_id(dir_vref, team) < 0
+	    || nexus_vref_grant_slot_for_id(node_vref, team) < 0)
+		return;
 
 	kmsg_init(&msg, buf, sizeof(buf), NX_B_QUERY_UPDATE);
 	kmsg_add_int32(&msg, "opcode", op);

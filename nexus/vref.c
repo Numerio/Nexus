@@ -8,6 +8,8 @@
 #include <linux/fs.h>
 #include <linux/hashtable.h>
 #include <linux/idr.h>
+#include <linux/cred.h>
+#include <linux/pid.h>
 #include <linux/kref.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
@@ -36,6 +38,97 @@ static DEFINE_IDA(vref_ida);
 #define NEXUS_VREF_GEN_MASK	((1u << NEXUS_VREF_GEN_BITS) - 1)
 
 static uint32_t nexus_vref_slot_gen[NEXUS_VREF_MAX_SLOTS];
+
+/* Slots one uid may hold, so no user can drain the pool. Root is not capped. */
+#define NEXUS_VREF_PER_UID	(1 << 16)
+
+struct vref_uid_acct {
+	struct hlist_node	node;
+	kuid_t			uid;
+	unsigned int		slots;
+};
+
+static DEFINE_HASHTABLE(vref_uid_hash, 6);
+static DEFINE_SPINLOCK(vref_uid_lock);
+
+static struct vref_uid_acct *vref_uid_find(kuid_t uid)
+{
+	struct vref_uid_acct *a;
+
+	hash_for_each_possible(vref_uid_hash, a, node, __kuid_val(uid))
+		if (uid_eq(a->uid, uid))
+			return a;
+	return NULL;
+}
+
+static int vref_uid_charge(kuid_t uid)
+{
+	struct vref_uid_acct *a, *fresh;
+	int ret = 0;
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	spin_lock(&vref_uid_lock);
+	a = vref_uid_find(uid);
+	if (!a && fresh) {
+		a = fresh;
+		fresh = NULL;
+		a->uid = uid;
+		hash_add(vref_uid_hash, &a->node, __kuid_val(uid));
+	}
+	if (!a)
+		ret = -ENOMEM;
+	else if (a->slots >= NEXUS_VREF_PER_UID && !uid_eq(uid, GLOBAL_ROOT_UID))
+		ret = -ENOSPC;
+	else
+		a->slots++;
+	spin_unlock(&vref_uid_lock);
+	kfree(fresh);
+	if (ret == -ENOSPC)
+		pr_warn_ratelimited("nexus: uid %u over its vref budget\n",
+			from_kuid(&init_user_ns, uid));
+	return ret;
+}
+
+static void vref_uid_uncharge(kuid_t uid)
+{
+	struct vref_uid_acct *a;
+
+	spin_lock(&vref_uid_lock);
+	a = vref_uid_find(uid);
+	if (a && --a->slots == 0) {
+		hash_del(&a->node);
+		kfree(a);
+	}
+	spin_unlock(&vref_uid_lock);
+}
+
+static void vref_slot_free(struct nexus_vref_slot *slot)
+{
+	list_del(&slot->node);
+	vref_uid_uncharge(slot->uid);
+	kfree(slot);
+}
+
+/* Real uid of a team, or INVALID_UID once it is gone. */
+static kuid_t vref_team_uid(pid_t team)
+{
+	struct task_struct *t;
+	struct pid *pid;
+	kuid_t uid = INVALID_UID;
+
+	if (team == current->tgid)
+		return current_uid();
+	pid = find_get_pid(team);
+	if (!pid)
+		return uid;
+	t = get_pid_task(pid, PIDTYPE_TGID);
+	put_pid(pid);
+	if (t) {
+		uid = task_uid(t);
+		put_task_struct(t);
+	}
+	return uid;
+}
 
 static int nexus_vref_id_alloc(void)
 {
@@ -104,8 +197,7 @@ nexus_vref_destroy(struct kref *kref)
 	hash_del(&entry->node);
 
 	list_for_each_entry_safe(slot, tmp, &entry->slots, node) {
-		list_del(&slot->node);
-		kfree(slot);
+		vref_slot_free(slot);
 	}
 
 	path_put(&entry->path);
@@ -266,6 +358,8 @@ nexus_vref_add_slot_for(struct nexus_vref *entry, pid_t target_team,
 	struct nexus_vref_slot *slot;
 	u64 start;
 	uint64_t key;
+	kuid_t uid;
+	int ret;
 
 	start = (target_team == current->tgid)
 		? nexus_current_team_start()
@@ -273,9 +367,18 @@ nexus_vref_add_slot_for(struct nexus_vref *entry, pid_t target_team,
 	if (start == 0)
 		return -ESRCH;
 
+	uid = vref_team_uid(target_team);
+	if (!uid_valid(uid))
+		return -ESRCH;
+	ret = vref_uid_charge(uid);
+	if (ret)
+		return ret;
 	slot = kzalloc(sizeof(*slot), GFP_KERNEL);
-	if (!slot)
+	if (!slot) {
+		vref_uid_uncharge(uid);
 		return -ENOMEM;
+	}
+	slot->uid = uid;
 
 	do {
 		key = get_random_u64();
@@ -328,8 +431,7 @@ nexus_vref_drop_slot(struct nexus_vref *entry, vref_key key)
 	list_for_each_entry_safe(slot, tmp, &entry->slots, node) {
 		if (slot->key != key || !nexus_slot_is_current(slot))
 			continue;
-		list_del(&slot->node);
-		kfree(slot);
+		vref_slot_free(slot);
 		ret = B_OK;
 		break;
 	}
@@ -817,8 +919,7 @@ drain_all_locked(bool log)
 
 		mutex_lock(&entry->slots_lock);
 		list_for_each_entry_safe(slot, stmp, &entry->slots, node) {
-			list_del(&slot->node);
-			kfree(slot);
+			vref_slot_free(slot);
 			reaped++;
 		}
 		mutex_unlock(&entry->slots_lock);
@@ -857,8 +958,7 @@ nexus_vref_team_exit(pid_t team)
 		mutex_lock(&entry->slots_lock);
 		list_for_each_entry_safe(slot, stmp, &entry->slots, node) {
 			if (slot->owner_team == (int)team) {
-				list_del(&slot->node);
-				kfree(slot);
+				vref_slot_free(slot);
 				reaped++;
 			}
 		}

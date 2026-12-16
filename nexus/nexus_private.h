@@ -270,6 +270,7 @@ struct nexus_vref_slot {
 	pid_t					owner_team;
 	u64					owner_start;	/* group leader start_boottime: tgids recycle */
 	fmode_t					allowed_mode;
+	kuid_t					uid;	/* charged owner */
 };
 
 struct nexus_vref {
