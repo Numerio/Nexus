@@ -109,6 +109,15 @@ static int validate_index_name(const char name[256])
 	if (memchr(name, '/', len))
 		return -EINVAL;
 
+	/* "." and ".." collide with directory entries. */
+	if (!strcmp(name, ".") || !strcmp(name, ".."))
+		return -EINVAL;
+
+	/* Store sidecar suffixes: .data, .jnl, .dirty. */
+	if (str_has_suffix(name, ".data") || str_has_suffix(name, ".jnl")
+			|| str_has_suffix(name, ".dirty"))
+		return -EINVAL;
+
 	return (int)len;
 }
 
