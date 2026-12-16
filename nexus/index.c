@@ -643,11 +643,10 @@ static int idx_read_entry_type(const char *entry_path, u32 *type_out)
 	return 0;
 }
 
-/* Take a hold on the data entry, creating it for the first holder.
- * Caller runs with the store creds. A type different from the existing
- * entry's is refused. */
-static int idx_data_attach(struct inode *inode, const char *uuid,
-			   const char *name, __u32 type, __u32 flags)
+/* Take a hold on the data entry, creating it for the first holder. Caller
+ * runs with the store creds. A different type is refused. */
+static int __idx_data_attach(struct inode *inode, const char *uuid,
+			     const char *name, __u32 type, __u32 flags)
 {
 	char dir[IDX_PATH_MAX];
 	char entry[IDX_PATH_MAX];
@@ -655,6 +654,8 @@ static int idx_data_attach(struct inode *inode, const char *uuid,
 	struct path p;
 	u32 have;
 	int ret;
+
+	lockdep_assert_held(&idx_data_lock);
 
 	ret = build_data_dir_path(uuid, dir, sizeof(dir));
 	if (ret)
@@ -666,7 +667,6 @@ static int idx_data_attach(struct inode *inode, const char *uuid,
 	if (ret)
 		return ret;
 
-	mutex_lock(&idx_data_lock);
 	ret = kern_path(entry, 0, &p);
 	if (ret == 0) {
 		path_put(&p);
@@ -688,6 +688,16 @@ static int idx_data_attach(struct inode *inode, const char *uuid,
 	if (inode)
 		(void)idx_store_rebuild_queue(inode, name, data);
 out:
+	return ret;
+}
+
+static int idx_data_attach(struct inode *inode, const char *uuid,
+			   const char *name, __u32 type, __u32 flags)
+{
+	int ret;
+
+	mutex_lock(&idx_data_lock);
+	ret = __idx_data_attach(inode, uuid, name, type, flags);
 	mutex_unlock(&idx_data_lock);
 	return ret;
 }
@@ -753,18 +763,25 @@ static bool idx_has_holder(const char *uuid, const char *name)
 }
 
 /* Drop the data entry once the last marker for the attribute is gone. */
-static void idx_data_release(const char *uuid, const char *name)
+static void __idx_data_release(const char *uuid, const char *name)
 {
 	char dir[IDX_PATH_MAX];
 	char data[IDX_PATH_MAX];
 
-	mutex_lock(&idx_data_lock);
+	lockdep_assert_held(&idx_data_lock);
+
 	if (!idx_has_holder(uuid, name) &&
 	    !build_data_dir_path(uuid, dir, sizeof(dir)) &&
 	    !idx_build_data_path(uuid, name, data, sizeof(data))) {
 		(void)idx_store_unlink_sidecars(data);
 		(void)idx_unlink_marker(dir, name);
 	}
+}
+
+static void idx_data_release(const char *uuid, const char *name)
+{
+	mutex_lock(&idx_data_lock);
+	__idx_data_release(uuid, name);
 	mutex_unlock(&idx_data_lock);
 }
 
@@ -1003,13 +1020,14 @@ long nexus_index_ioctl_create(unsigned long arg)
 		}
 	}
 
-	ret = idx_data_attach(inode, uuid, req.name, req.type, req.flags);
-	if (ret)
-		goto out_creds;
-
-	ret = idx_make_marker(dir, req.name, req.type, req.flags, 0600);
-	if (ret)
-		idx_data_release(uuid, req.name);
+	mutex_lock(&idx_data_lock);
+	ret = __idx_data_attach(inode, uuid, req.name, req.type, req.flags);
+	if (!ret) {
+		ret = idx_make_marker(dir, req.name, req.type, req.flags, 0600);
+		if (ret)
+			__idx_data_release(uuid, req.name);
+	}
+	mutex_unlock(&idx_data_lock);
 
 out_creds:
 	idx_store_creds_put(c, old);
