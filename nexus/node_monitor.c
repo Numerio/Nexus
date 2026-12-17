@@ -33,6 +33,7 @@ extern struct hlist_head nexus_teams;
 #include "nexus_xattr.h"
 #include "attribute.h"
 #include "index.h"
+#include "index_store.h"
 #include "volume.h"
 #include "fs_caps.h"
 
@@ -1848,6 +1849,37 @@ void nexus_nm_release_mount(struct vfsmount *mnt)
 	}
 	kfree(marks);
 	fsnotify_wait_marks_destroyed();
+}
+
+/* Index rebuild walks pin the mount, stop them before the busy check. */
+static void nexus_nm_stop_rebuilds(struct nexus_vref_revoke __user *uarg)
+{
+	struct nexus_vref_revoke k;
+	struct path target;
+
+	if (!capable(CAP_SYS_ADMIN) || copy_from_user(&k, uarg, sizeof(k)))
+		return;
+	if (user_path_at(AT_FDCWD, u64_to_user_ptr(k.path), 0, &target))
+		return;
+	if (target.dentry == target.mnt->mnt_root)
+		idx_store_rebuild_cancel(target.mnt->mnt_sb);
+	path_put(&target);
+}
+
+/* The revoke failed, so the volume stays mounted with its dirty marker
+ * and no walk left: queue the rebuild again through the dirty path. */
+static void nexus_nm_restart_rebuilds(struct nexus_vref_revoke __user *uarg)
+{
+	struct nexus_vref_revoke k;
+	struct path target;
+
+	if (!capable(CAP_SYS_ADMIN) || copy_from_user(&k, uarg, sizeof(k)))
+		return;
+	if (user_path_at(AT_FDCWD, u64_to_user_ptr(k.path), 0, &target))
+		return;
+	if (target.dentry == target.mnt->mnt_root)
+		nexus_index_mark_dirty(target.dentry->d_inode);
+	path_put(&target);
 }
 
 static void nm_sb_watch_exit(void)
@@ -3777,10 +3809,18 @@ static long nexus_nm_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	case NEXUS_VREF_RELEASE:
 	case NEXUS_VREF_OPEN:
 		return nexus_vref_ioctl(cmd, arg);
-	case NEXUS_VREF_REVOKE_MOUNT:
-		return nexus_vref_revoke_mount(
-			(struct nexus_vref_revoke __user *)arg,
-			nexus_nm_mount_pins, nexus_nm_release_mount);
+	case NEXUS_VREF_REVOKE_MOUNT: {
+		struct nexus_vref_revoke __user *uarg =
+			(struct nexus_vref_revoke __user *)arg;
+		long ret;
+
+		nexus_nm_stop_rebuilds(uarg);
+		ret = nexus_vref_revoke_mount(uarg, nexus_nm_mount_pins,
+					       nexus_nm_release_mount);
+		if (ret < 0)
+			nexus_nm_restart_rebuilds(uarg);
+		return ret;
+	}
 	case NEXUS_QUERY_VOLUME_FLAGS:
 		return nexus_volume_ioctl_query_flags(arg);
 	case NEXUS_ATTR_DIR_OPEN:

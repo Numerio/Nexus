@@ -18,6 +18,8 @@ int  idx_store_dirty_set(const char *data_path);
 int  idx_store_dirty_clear(const char *data_path);
 int  idx_store_dirty_exists(const char *data_path);
 
+void idx_store_rebuild_cancel(struct super_block *sb);
+
 /* Queue a background rebuild walk for one index. Does not block. */
 int  idx_store_rebuild_queue(struct inode *any_inode,
 			     const char *index_name,

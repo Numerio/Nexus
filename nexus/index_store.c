@@ -221,13 +221,20 @@ int idx_store_dirty_exists(const char *data_path)
 
 struct idx_rebuild_work {
 	struct work_struct	 work;
+	struct list_head	 node;
+	bool			 stop;
 	struct inode		*vol_root;	/* s_root, igrab'd */
 	void			*lk;		/* index.c lock ref */
 	char			 index_name[256];
 	char			 data_path[IDX_PATH_MAX];
 };
 
+static DEFINE_SPINLOCK(idx_rebuild_lock);
+static LIST_HEAD(idx_rebuild_list);
+static DECLARE_WAIT_QUEUE_HEAD(idx_rebuild_wq);
+
 struct idx_rebuild_iter {
+	struct idx_rebuild_work	*rw;
 	struct dir_context	 base;
 	struct path		 root_path;
 	const char		*index_name;
@@ -253,6 +260,8 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 	(void)ino;
 	(void)d_type;
 
+	if (READ_ONCE(wi->rw->stop))
+		return false;
 	if (namlen <= 0 || namlen > 255)
 		return true;
 	if (name[0] == '.' && (namlen == 1 || (namlen == 2 && name[1] == '.')))
@@ -336,6 +345,7 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 			memset(&child_it, 0, sizeof(child_it));
 			child_it.base.actor = idx_rebuild_emit;
 			child_it.base.pos = 0;
+			child_it.rw = wi->rw;
 			child_it.root_path = child_path;
 			path_get(&child_path);
 			child_it.index_name = wi->index_name;
@@ -361,7 +371,17 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 	}
 
 	dput(child);
-	return true;
+	return !READ_ONCE(wi->rw->stop);
+}
+
+/* Drops the refs the queue path handed over. The queued flag is cleared
+ * by the caller before the work leaves idx_rebuild_list. */
+static void idx_rebuild_finish(struct idx_rebuild_work *rw, bool ok)
+{
+	nexus_index_rebuild_end(rw->vol_root, ok);
+	iput(rw->vol_root);
+	nexus_index_lock_put(rw->lk);
+	kfree(rw);
 }
 
 static void idx_rebuild_work_fn(struct work_struct *work)
@@ -376,6 +396,11 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 	char dir[IDX_PATH_MAX];
 	const char *slash;
 	int ret;
+
+	if (READ_ONCE(rw->stop)) {
+		ret = -ECANCELED;
+		goto out;
+	}
 
 	/* Any path on the volume gives the vfsmount. */
 	slash = strrchr(data_path, '/');
@@ -408,6 +433,7 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 	}
 
 	memset(&it, 0, sizeof(it));
+	it.rw = rw;
 	it.base.actor = idx_rebuild_emit;
 	it.base.pos = 0;
 	it.root_path = rootf->f_path;
@@ -418,7 +444,9 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 	it.depth = 0;
 
 	ret = iterate_dir(rootf, &it.base);
-	if (ret < 0 && it.err == 0) {
+	if (READ_ONCE(rw->stop))
+		ret = -ECANCELED;
+	else if (ret < 0 && it.err == 0) {
 		/* keep iterate_dir's error */
 	} else {
 		ret = it.err;
@@ -439,11 +467,59 @@ out:
 		(void)idx_store_dirty_clear(data_path);
 		nexus_index_lock_mark_replayed(rw->lk);
 	}
+	/* Cancel waits for the list, so the flag must drop before the work
+	 * leaves it: a requeue after cancel must not race this. */
 	nexus_index_lock_rebuild_queued_set(rw->lk, false);
-	nexus_index_rebuild_end(rw->vol_root, ret == 0);
-	iput(rw->vol_root);
-	nexus_index_lock_put(rw->lk);
-	kfree(rw);
+	spin_lock(&idx_rebuild_lock);
+	list_del(&rw->node);
+	spin_unlock(&idx_rebuild_lock);
+	wake_up_all(&idx_rebuild_wq);
+	idx_rebuild_finish(rw, ret == 0 || ret == -ECANCELED);
+}
+
+static bool idx_rebuild_on_sb(struct super_block *sb)
+{
+	struct idx_rebuild_work *rw;
+	bool found = false;
+
+	spin_lock(&idx_rebuild_lock);
+	list_for_each_entry(rw, &idx_rebuild_list, node)
+		if (rw->vol_root->i_sb == sb) {
+			found = true;
+			break;
+		}
+	spin_unlock(&idx_rebuild_lock);
+	return found;
+}
+
+void idx_store_rebuild_cancel(struct super_block *sb)
+{
+	struct idx_rebuild_work *rw, *tmp;
+	LIST_HEAD(dropped);
+
+	spin_lock(&idx_rebuild_lock);
+	list_for_each_entry_safe(rw, tmp, &idx_rebuild_list, node) {
+		if (rw->vol_root->i_sb != sb)
+			continue;
+		WRITE_ONCE(rw->stop, true);
+		if (cancel_work(&rw->work)) {
+			/* The work never runs: clear the flag while the list
+			 * still shows it, so list-empty always implies the
+			 * flag is gone. */
+			nexus_index_lock_rebuild_queued_set(rw->lk, false);
+			list_move(&rw->node, &dropped);
+		}
+	}
+	spin_unlock(&idx_rebuild_lock);
+
+	list_for_each_entry_safe(rw, tmp, &dropped, node) {
+		list_del(&rw->node);
+		idx_rebuild_finish(rw, true);
+	}
+	/* A concurrent waiter only sleeps while the list is non-empty; it
+	 * must see the drops above or it waits forever. */
+	wake_up_all(&idx_rebuild_wq);
+	wait_event(idx_rebuild_wq, !idx_rebuild_on_sb(sb));
 }
 
 int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
@@ -483,7 +559,12 @@ int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
 	nexus_index_lock_rebuild_queued_set(lk, true);
 
 	nexus_index_rebuild_begin(rw->vol_root);
+	spin_lock(&idx_rebuild_lock);
+	list_add_tail(&rw->node, &idx_rebuild_list);
 	ret = queue_work(system_wq, &rw->work);
+	if (!ret)
+		list_del(&rw->node);
+	spin_unlock(&idx_rebuild_lock);
 	if (!ret) {
 		nexus_index_rebuild_end(rw->vol_root, true);
 		/* Already queued: drop the transferred refs. */
