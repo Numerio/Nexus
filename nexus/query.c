@@ -976,6 +976,8 @@ struct query_ctx {
 	struct q_live	*live;
 };
 
+#define Q_ATTR_FAST_LEN 128
+
 static int q_read_attr(struct query_ctx *ctx, struct dentry *dentry,
 		       const char *attr, const char *name_override,
 		       u32 *out_type, char **out_val, size_t *out_len)
@@ -983,7 +985,9 @@ static int q_read_attr(struct query_ctx *ctx, struct dentry *dentry,
 	char xname[XATTR_NAME_MAX + 1];
 	size_t alen;
 	ssize_t len;
-	char *buf;
+	char *buf = NULL;
+	char sbuf[Q_ATTR_FAST_LEN];
+	const char *data;
 	int ret;
 
 	if (strcmp(attr, "name") == 0) {
@@ -1040,26 +1044,30 @@ static int q_read_attr(struct query_ctx *ctx, struct dentry *dentry,
 	if (nexus_xattr_build(attr, alen, xname, sizeof(xname)) != 0)
 		return -ENAMETOOLONG;
 
-	len = vfs_getxattr(ctx->idmap, dentry, xname, NULL, 0);
-	if (len < 0)
+	/* 4-byte LE type + data (attribute.c); most fit sbuf in one call. */
+	len = vfs_getxattr(ctx->idmap, dentry, xname, sbuf, sizeof(sbuf));
+	if (len == -ERANGE) {
+		len = vfs_getxattr(ctx->idmap, dentry, xname, NULL, 0);
+		if (len < 0)
+			return (int)len;
+		buf = kvmalloc((size_t)len, GFP_KERNEL_ACCOUNT);
+		if (!buf)
+			return -ENOMEM;
+		len = vfs_getxattr(ctx->idmap, dentry, xname, buf, (size_t)len);
+		data = buf;
+	} else if (len < 0)
 		return (int)len;
-	/* Attr payloads are 4-byte little-endian type + data (attribute.c). */
-	if (len < 4)
-		return -ENODATA;
+	else
+		data = sbuf;
 
-	buf = kvmalloc((size_t)len, GFP_KERNEL_ACCOUNT);
-	if (!buf)
-		return -ENOMEM;
-
-	len = vfs_getxattr(ctx->idmap, dentry, xname, buf, (size_t)len);
 	if (len < 4) {
 		kvfree(buf);
 		return (len < 0) ? (int)len : -ENODATA;
 	}
 
-	*out_type = get_unaligned_le32(buf);
+	*out_type = get_unaligned_le32(data);
 	*out_len = (size_t)len - 4;
-	*out_val = kmemdup_nul(buf + 4, *out_len, GFP_KERNEL_ACCOUNT);
+	*out_val = kmemdup_nul(data + 4, *out_len, GFP_KERNEL_ACCOUNT);
 	kvfree(buf);
 	if (!*out_val)
 		return -ENOMEM;
