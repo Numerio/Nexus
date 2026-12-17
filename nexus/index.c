@@ -705,21 +705,23 @@ static int idx_data_attach(struct inode *inode, const char *uuid,
 	return ret;
 }
 
+#define IDX_HOLDER_BATCH 32
+
 struct idx_holder {
 	struct dir_context ctx;
-	const char *uuid;
-	const char *name;
-	bool found;
+	unsigned int uids[IDX_HOLDER_BATCH];
+	int count;
 };
 
+/*
+ * Only collects uids: overlay iterates with the dir locked exclusive,
+ * so a lookup from here would deadlock on it.
+ */
 static bool idx_holder_actor(struct dir_context *ctx, const char *dname,
 			     int namlen, loff_t off, u64 ino,
 			     unsigned int type)
 {
 	struct idx_holder *h = container_of(ctx, struct idx_holder, ctx);
-	char dir[IDX_PATH_MAX];
-	char path[IDX_PATH_MAX];
-	struct path p;
 	unsigned int uid;
 	char tmp[16];
 
@@ -729,25 +731,20 @@ static bool idx_holder_actor(struct dir_context *ctx, const char *dname,
 	tmp[namlen] = '\0';
 	if (kstrtouint(tmp, 10, &uid))
 		return true;
-	if (build_user_dir_path(h->uuid, uid, dir, sizeof(dir)) ||
-	    build_marker_path(dir, h->name, path, sizeof(path)))
-		return true;
-	if (kern_path(path, 0, &p) == 0) {
-		path_put(&p);
-		h->found = true;
-		return false;
-	}
-	return true;
+	h->uids[h->count++] = uid;
+	return h->count < IDX_HOLDER_BATCH;
 }
 
 static bool idx_has_holder(const char *uuid, const char *name)
 {
-	struct idx_holder h = { .ctx.actor = idx_holder_actor,
-				.uuid = uuid, .name = name };
+	struct idx_holder h = { .ctx.actor = idx_holder_actor };
 	char dir[IDX_PATH_MAX];
+	char udir[IDX_PATH_MAX];
 	char path[IDX_PATH_MAX];
 	struct path p;
 	struct file *f;
+	bool found = false;
+	int i;
 
 	if (!build_system_dir_path(uuid, dir, sizeof(dir)) &&
 	    !build_marker_path(dir, name, path, sizeof(path)) &&
@@ -760,9 +757,23 @@ static bool idx_has_holder(const char *uuid, const char *name)
 	f = idx_open_dir(dir);
 	if (IS_ERR_OR_NULL(f))
 		return false;
-	(void)iterate_dir(f, &h.ctx);
+	do {
+		h.count = 0;
+		if (iterate_dir(f, &h.ctx) < 0)
+			break;
+		for (i = 0; i < h.count && !found; i++) {
+			if (build_user_dir_path(uuid, h.uids[i], udir,
+						sizeof(udir)) ||
+			    build_marker_path(udir, name, path, sizeof(path)))
+				continue;
+			if (kern_path(path, 0, &p) == 0) {
+				path_put(&p);
+				found = true;
+			}
+		}
+	} while (!found && h.count == IDX_HOLDER_BATCH);
 	fput(f);
-	return h.found;
+	return found;
 }
 
 /* Drop the data entry once the last marker for the attribute is gone. */
@@ -841,9 +852,11 @@ static int idx_dir_iterate(struct file *file, struct dir_context *ctx)
 			idctx->phase++;
 			continue;
 		}
-		fw.ctx.pos = idctx->pos[ph];
-		ret = b->f_op->iterate_shared(b, &fw.ctx);
-		idctx->pos[ph] = fw.ctx.pos;
+		/* iterate_dir() takes the backing dir's lock; overlay's iterator
+		 * expects it held. */
+		b->f_pos = idctx->pos[ph];
+		ret = iterate_dir(b, &fw.ctx);
+		idctx->pos[ph] = b->f_pos;
 		if (ret)
 			return ret;
 		if (fw.full)
