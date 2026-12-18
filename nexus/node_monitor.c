@@ -4093,6 +4093,8 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 	}
 	dput(node);
 	listener_snaps_free(snap, snap_count);
+	if (snap_count > 0)
+		send_queued_notifications();
 
 	nm_xattr_notify_parent(inode, stripped_name, cause, mark);
 	fsnotify_put_mark(fs_mark);
