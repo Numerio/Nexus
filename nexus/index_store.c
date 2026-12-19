@@ -233,28 +233,37 @@ static DEFINE_SPINLOCK(idx_rebuild_lock);
 static LIST_HEAD(idx_rebuild_list);
 static DECLARE_WAIT_QUEUE_HEAD(idx_rebuild_wq);
 
+struct idx_rebuild_dir {
+	struct list_head	 node;
+	struct path		 path;
+	int			 depth;
+};
+
 struct idx_rebuild_iter {
 	struct idx_rebuild_work	*rw;
 	struct dir_context	 base;
 	struct path		 root_path;
 	const char		*index_name;
+	struct list_head	 pending;
 	char			 xattr_name[XATTR_NAME_MAX + 1];
+	char			 nbuf[256];
+	char			 payload[4 + IDX_VALUE_MAX];
 	int			 depth;
 	int			 err;
 	u64			 scanned;
 	u64			 indexed;
 };
 
+/* Directories are only queued here, never iterated: the walk is
+ * driven iteratively by idx_rebuild_work_fn to keep the stack flat. */
 static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 			     int namlen, loff_t offset, u64 ino,
 			     unsigned int d_type)
 {
 	struct idx_rebuild_iter *wi =
 		container_of(ctx, struct idx_rebuild_iter, base);
-	char nbuf[256];
 	struct dentry *child;
 	struct inode *inode;
-	bool recurse = false;
 
 	(void)offset;
 	(void)ino;
@@ -267,10 +276,10 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 	if (name[0] == '.' && (namlen == 1 || (namlen == 2 && name[1] == '.')))
 		return true;
 
-	memcpy(nbuf, name, namlen);
-	nbuf[namlen] = '\0';
+	memcpy(wi->nbuf, name, namlen);
+	wi->nbuf[namlen] = '\0';
 
-	child = st_lookup_one(nbuf, wi->root_path.dentry);
+	child = st_lookup_one(wi->nbuf, wi->root_path.dentry);
 	if (IS_ERR(child)) {
 		int e = PTR_ERR(child);
 
@@ -288,11 +297,10 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 	wi->scanned++;
 
 	if (S_ISREG(inode->i_mode)) {
-		char payload[4 + IDX_VALUE_MAX];
 		ssize_t got;
 
 		got = vfs_getxattr(&nop_mnt_idmap, child, wi->xattr_name,
-				   payload, sizeof(payload));
+				   wi->payload, sizeof(wi->payload));
 		if (got > 4) {
 			/* Payload is a 4-byte le type then the data. */
 			struct timespec64 ts;
@@ -316,7 +324,7 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 			pret = nexus_index_tree_apply_put(inode,
 					wi->index_name,
 					inode->i_ino, parent_ino,
-					payload + 4, (u32)got - 4,
+					wi->payload + 4, (u32)got - 4,
 					IDX_REC_F_BUCKETS, sb, mb);
 			if (pret)
 				wi->err = pret;
@@ -325,49 +333,18 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 		}
 	} else if (S_ISDIR(inode->i_mode) &&
 		   wi->depth < IDX_REBUILD_MAX_DEPTH) {
-		recurse = true;
-	}
+		struct idx_rebuild_dir *d = kmalloc(sizeof(*d), GFP_KERNEL);
 
-	if (recurse) {
-		struct idx_rebuild_iter child_it;
-		struct path child_path;
-		struct file *childf;
-		int cret;
-
-		child_path.dentry = child;
-		child_path.mnt = wi->root_path.mnt;
-		path_get(&child_path);
-
-		childf = dentry_open(&child_path,
-				      O_RDONLY | O_DIRECTORY | O_CLOEXEC,
-				      current_cred());
-		if (!IS_ERR(childf)) {
-			memset(&child_it, 0, sizeof(child_it));
-			child_it.base.actor = idx_rebuild_emit;
-			child_it.base.pos = 0;
-			child_it.rw = wi->rw;
-			child_it.root_path = child_path;
-			path_get(&child_path);
-			child_it.index_name = wi->index_name;
-			strscpy(child_it.xattr_name, wi->xattr_name,
-				sizeof(child_it.xattr_name));
-			child_it.depth = wi->depth + 1;
-			cret = iterate_dir(childf, &child_it.base);
-			if (cret < 0 && child_it.err == 0)
-				child_it.err = cret;
-			if (child_it.err && !wi->err)
-				wi->err = child_it.err;
-			wi->scanned += child_it.scanned;
-			wi->indexed += child_it.indexed;
-			path_put(&child_it.root_path);
-			fput(childf);
-		} else {
-			cret = PTR_ERR(childf);
-			if (!(cret == -ESTALE || cret == -ENOENT ||
-			      cret == -ENOTDIR) && !wi->err)
-				wi->err = cret;
+		if (!d) {
+			if (!wi->err)
+				wi->err = -ENOMEM;
+			dput(child);
+			return false;
 		}
-		path_put(&child_path);
+		d->path.dentry = dget(child);
+		d->path.mnt = mntget(wi->root_path.mnt);
+		d->depth = wi->depth + 1;
+		list_add(&d->node, &wi->pending);
 	}
 
 	dput(child);
@@ -388,7 +365,8 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 {
 	struct idx_rebuild_work *rw =
 		container_of(work, struct idx_rebuild_work, work);
-	struct idx_rebuild_iter it;
+	struct idx_rebuild_iter *itp = NULL;
+	struct idx_rebuild_dir *d, *tmp;
 	struct path vol_path;
 	struct path walk_root;
 	struct file *rootf = NULL;
@@ -432,35 +410,75 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 		goto out;
 	}
 
-	memset(&it, 0, sizeof(it));
-	it.rw = rw;
-	it.base.actor = idx_rebuild_emit;
-	it.base.pos = 0;
-	it.root_path = rootf->f_path;
-	path_get(&it.root_path);
-	it.index_name = rw->index_name;
-	snprintf(it.xattr_name, sizeof(it.xattr_name), "%s%s",
+	itp = kzalloc(sizeof(*itp), GFP_KERNEL);
+	if (!itp) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	itp->rw = rw;
+	itp->base.actor = idx_rebuild_emit;
+	INIT_LIST_HEAD(&itp->pending);
+	itp->index_name = rw->index_name;
+	snprintf(itp->xattr_name, sizeof(itp->xattr_name), "%s%s",
 		 ATTR_PREFIX_STR, rw->index_name);
-	it.depth = 0;
 
-	ret = iterate_dir(rootf, &it.base);
-	if (READ_ONCE(rw->stop))
-		ret = -ECANCELED;
-	else if (ret < 0 && it.err == 0) {
-		/* keep iterate_dir's error */
-	} else {
-		ret = it.err;
+	itp->root_path = rootf->f_path;
+	path_get(&itp->root_path);
+	itp->depth = 0;
+	ret = iterate_dir(rootf, &itp->base);
+	path_put(&itp->root_path);
+	fput(rootf);
+	rootf = NULL;
+	if (ret < 0 && itp->err == 0)
+		itp->err = ret;
+
+	while (!READ_ONCE(rw->stop) && !itp->err &&
+	       !list_empty(&itp->pending)) {
+		struct file *f;
+		int cret;
+
+		d = list_first_entry(&itp->pending, struct idx_rebuild_dir,
+				     node);
+		list_del(&d->node);
+		f = dentry_open(&d->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+				current_cred());
+		if (IS_ERR(f)) {
+			cret = PTR_ERR(f);
+			if (!(cret == -ESTALE || cret == -ENOENT ||
+			      cret == -ENOTDIR))
+				itp->err = cret;
+		} else {
+			itp->root_path = d->path;
+			itp->depth = d->depth;
+			itp->base.pos = 0;
+			cret = iterate_dir(f, &itp->base);
+			if (cret < 0 && itp->err == 0)
+				itp->err = cret;
+			fput(f);
+		}
+		path_put(&d->path);
+		kfree(d);
 	}
 
-	st_info("rebuild %s: scanned=%llu indexed=%llu err=%d\n",
-		rw->index_name, (unsigned long long)it.scanned,
-		(unsigned long long)it.indexed, ret);
+	if (READ_ONCE(rw->stop))
+		ret = -ECANCELED;
+	else
+		ret = itp->err;
 
-	path_put(&it.root_path);
+	st_info("rebuild %s: scanned=%llu indexed=%llu err=%d\n",
+		rw->index_name, (unsigned long long)itp->scanned,
+		(unsigned long long)itp->indexed, ret);
 
 out:
 	if (rootf)
 		fput(rootf);
+	if (itp) {
+		list_for_each_entry_safe(d, tmp, &itp->pending, node) {
+			path_put(&d->path);
+			kfree(d);
+		}
+		kfree(itp);
+	}
 	/* Fold and clear the dirty flag only on full success. */
 	if (ret == 0) {
 		(void)idx_jnl_drain(data_path);
