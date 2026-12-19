@@ -20,6 +20,11 @@
 
 #ifdef __KERNEL__
 
+#include <linux/workqueue.h>
+
+/* Unbound default workqueue; system_unbound_wq exists on all kernels. */
+#define nexus_wq system_unbound_wq
+
 #define B_OS_NAME_LENGTH 32
 
 typedef int32_t status_t;

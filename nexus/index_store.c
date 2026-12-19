@@ -579,7 +579,7 @@ int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
 	nexus_index_rebuild_begin(rw->vol_root);
 	spin_lock(&idx_rebuild_lock);
 	list_add_tail(&rw->node, &idx_rebuild_list);
-	ret = queue_work(system_wq, &rw->work);
+	ret = queue_work(nexus_wq, &rw->work);
 	if (!ret)
 		list_del(&rw->node);
 	spin_unlock(&idx_rebuild_lock);

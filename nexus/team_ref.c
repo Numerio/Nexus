@@ -150,7 +150,7 @@ team_ref_queue_notice(int32_t port, uint32_t token, uint32_t what,
 	spin_lock(&team_ref_pending_lock);
 	list_add_tail(&notice->node, &team_ref_pending);
 	spin_unlock(&team_ref_pending_lock);
-	schedule_work(&team_ref_deliver);
+	queue_work(nexus_wq, &team_ref_deliver);
 }
 
 

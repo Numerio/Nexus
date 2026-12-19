@@ -2237,7 +2237,7 @@ static void idx_dirty_kick(struct inode *inode)
 	}
 	list_add_tail(&k->list, &idx_kicks);
 	spin_unlock_irqrestore(&idx_kicks_lock, flags);
-	queue_work(system_wq, &idx_dirty_work);
+	queue_work(nexus_wq, &idx_dirty_work);
 }
 
 /* Find or create the state. Caller holds idx_vol_lock. NULL on allocation
