@@ -265,6 +265,7 @@ long nexus_attr_ioctl_dir_open(unsigned long arg)
 					ret = -ENOMEM;
 					goto err_list;
 				}
+				nexus_xattr_escape_slash(names[count]);
 				count++;
 			}
 			entry += len + 1;
