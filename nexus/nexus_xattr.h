@@ -29,6 +29,19 @@ static inline int nexus_xattr_build(const char *name, size_t alen,
 	return 0;
 }
 
+/* Attribute names may contain a slash (MIME types: BEOS:L:text/plain), but a
+ * directory entry may not: getdents64 fails with EIO on the first one and the
+ * attribute list stops there. The attribute directory therefore hands out the
+ * slash as this byte; libroot turns it back (see _kern_read_dir). */
+#define NEXUS_ATTR_SLASH_ESC	((char)0x01)
+
+static inline void nexus_xattr_escape_slash(char *name)
+{
+	for (; *name; name++)
+		if (*name == '/')
+			*name = NEXUS_ATTR_SLASH_ESC;
+}
+
 static inline bool nexus_xattr_is_prefixed(const char *name)
 {
 	return strncmp(name, NEXUS_ATTR_PREFIX, NEXUS_ATTR_PREFIX_LEN) == 0;
