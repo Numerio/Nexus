@@ -19,7 +19,9 @@ long     nexus_vref_revoke_mount(struct nexus_vref_revoke __user *uarg,
 		unsigned int (*pins)(struct vfsmount *),
 		void (*release)(struct vfsmount *));
 int32_t  nexus_vref_create_from_file(struct file *file);
-int      nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team);
+int      nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team,
+		uint64_t *out_key);
+void     nexus_vref_drop_granted_slot(int32_t id, uint64_t key);
 /* Pins the given path (dentry + vfsmount) for the vref's lifetime. */
 int32_t  nexus_vref_create_from_path(const struct path *src, fmode_t mode);
 void     nexus_vref_drop_kernel_ref(int32_t id);

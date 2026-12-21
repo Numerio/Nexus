@@ -938,6 +938,7 @@ struct q_dir_vref {
 	struct hlist_node	node;
 	struct dentry		*dentry;
 	int32_t			id;
+	vref_key		grant_key;
 };
 
 struct q_result {
@@ -1176,6 +1177,7 @@ static void q_dir_vrefs_release(struct query_ctx *ctx)
 	for (bkt = 0; bkt < (1 << Q_DIRVREF_HASH_BITS); bkt++) {
 		hlist_for_each_entry_safe(e, tmp, &ctx->dir_vrefs[bkt], node) {
 			hlist_del(&e->node);
+			nexus_vref_drop_granted_slot(e->id, e->grant_key);
 			nexus_vref_drop_kernel_ref(e->id);
 			dput(e->dentry);
 			kfree(e);
@@ -1193,7 +1195,7 @@ static void q_dir_vrefs_grant(struct query_ctx *ctx, pid_t team)
 
 	for (bkt = 0; bkt < (1 << Q_DIRVREF_HASH_BITS); bkt++) {
 		hlist_for_each_entry(e, &ctx->dir_vrefs[bkt], node)
-			nexus_vref_grant_slot_for_id(e->id, team);
+			nexus_vref_grant_slot_for_id(e->id, team, &e->grant_key);
 	}
 }
 
@@ -2426,7 +2428,8 @@ long nexus_query_ioctl_open(unsigned long arg)
 		q_live_seed(ctx, live);
 
 	/* The opener acquires these vrefs through VRefCache, which
-	 * needs a slot owned by this team first. */
+	 * needs a slot owned by this team first. Held until the query
+	 * closes; by then each result ref holds its own slot. */
 	q_dir_vrefs_grant(ctx, current->tgid);
 
 	fd = anon_inode_getfd("[nexus-query]", &q_result_fops, ctx,

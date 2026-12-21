@@ -698,15 +698,15 @@ nexus_vref_mint_slot_for(struct nexus_vref *entry, pid_t target_team,
 
 
 int
-nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team)
+nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team, vref_key *out_key)
 {
 	struct nexus_vref *entry;
 	struct nexus_vref_slot *s;
 	bool already_owns = false;
-	uint64_t key;
 	u64 tstart;
 	int ret;
 
+	*out_key = 0;
 	if (target_team <= 0)
 		return -EINVAL;
 
@@ -735,13 +735,30 @@ nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team)
 	}
 
 	ret = nexus_vref_add_slot_for(entry, target_team,
-		nexus_vref_backing_mode(entry), &key);
+		nexus_vref_backing_mode(entry), out_key);
 	nexus_vref_kref_release(entry);
 	return ret;
 }
 
 
+/* Drops a slot the calling team was granted; *key came from the grant. */
+void
+nexus_vref_drop_granted_slot(int32_t id, vref_key key)
+{
+	struct nexus_vref *entry;
+
+	if (key == 0)
+		return;
+	mutex_lock(&fd_map_lock);
+	entry = find_entry_locked(id);
+	if (entry != NULL)
+		nexus_vref_drop_slot(entry, key);
+	mutex_unlock(&fd_map_lock);
+}
+
+
 EXPORT_SYMBOL(nexus_vref_grant_slot_for_id);
+EXPORT_SYMBOL(nexus_vref_drop_granted_slot);
 EXPORT_SYMBOL(nexus_vref_ioctl);
 EXPORT_SYMBOL(nexus_vref_create_from_file);
 EXPORT_SYMBOL(nexus_vref_create_from_path);
