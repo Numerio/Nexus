@@ -1543,17 +1543,14 @@ static void q_send_live(struct query_ctx *ctx, u32 opcode,
 	struct kmsg_builder msg;
 	int32_t op = (int32_t)opcode;
 	uint64_t sentinel = nexus_volume_sentinel_dev();
-	pid_t team;
+	struct nexus_port_cap_in caps[2] = {
+		{ .kind = NEXUS_PORT_CAP_VREF, .vref_id = dir_vref },
+		{ .kind = NEXUS_PORT_CAP_VREF, .vref_id = node_vref },
+	};
 
 	if (!ctx->is_live || ctx->port < 0)
 		return;
 	if (node_vref < 0 || dir_vref < 0)
-		return;
-
-	/* Over the owner's vref budget: nothing it could open, so no event. */
-	team = nexus_port_team_of(ctx->port);
-	if (nexus_vref_grant_slot_for_id(dir_vref, team) < 0
-	    || nexus_vref_grant_slot_for_id(node_vref, team) < 0)
 		return;
 
 	kmsg_init(&msg, buf, sizeof(buf), NX_B_QUERY_UPDATE);
@@ -1569,7 +1566,8 @@ static void q_send_live(struct query_ctx *ctx, u32 opcode,
 		(int64_t)dir_vref, name ? name : "");
 	kmsg_finalize(&msg, ctx->port, (uint32_t)ctx->token);
 
-	nexus_write_port(ctx->port, NX_B_QUERY_UPDATE, msg.buffer, msg.size);
+	nexus_write_port_with_caps(ctx->port, NX_B_QUERY_UPDATE, msg.buffer,
+		msg.size, caps, 2);
 }
 
 /* Live-query registry: one entry per open live query. The mutex (not a

@@ -1559,10 +1559,15 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 
 	for (i = 0; i < buf->cap_count; i++) {
 		uint64_t key = 0;
-		ret = nexus_vref_mint_slot_for(buf->caps[i].vref,
-			current->tgid, &key);
-		if (ret != B_OK)
-			goto out;
+		/* A cap that can't be minted is gone; the message still is not. */
+		if (nexus_vref_mint_slot_for(buf->caps[i].vref, current->tgid,
+				&key) != B_OK) {
+			caps_out[i].kind = 0;
+			caps_out[i].vref_id = buf->caps[i].vref->id;
+			caps_out[i].buffer_offset = buf->caps[i].buffer_offset;
+			caps_out[i].key = 0;
+			continue;
+		}
 		caps_out[i].kind = NEXUS_PORT_CAP_VREF;
 		caps_out[i].vref_id = buf->caps[i].vref->id;
 		caps_out[i].buffer_offset = buf->caps[i].buffer_offset;

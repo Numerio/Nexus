@@ -150,49 +150,15 @@ static const char *fsn_mask_str(uint32_t mask)
 typedef int32_t port_id;
 
 
-static void
-nm_grant_vrefs_in_kmsg(const char *buffer, size_t size, pid_t target_team)
-{
-	size_t off;
-
-	if (target_team <= 0 || buffer == NULL || size < KMSG_HEADER_SIZE)
-		return;
-
-	off = KMSG_HEADER_SIZE;
-	while (off + 18 <= size) {
-		const char *fp = buffer + off;
-		uint32_t type = *(const uint32_t *)(fp + 0);
-		int32_t field_size = *(const int32_t *)(fp + 12);
-		int16_t header_size = *(const int16_t *)(fp + 16);
-
-		if (field_size <= 0 || (size_t)field_size > size - off)
-			break;
-		if (header_size <= 0
-				|| (size_t)header_size > (size_t)field_size)
-			break;
-
-		if ((type == B_NODE_REF_TYPE || type == B_REF_TYPE)
-				&& (size_t)header_size + 16 <= (size_t)field_size) {
-			const char *vp = fp + header_size;
-			int64_t id = *(const int64_t *)(vp + 4 + 8);
-
-			if (id >= 0 && id <= S32_MAX)
-				nexus_vref_grant_slot_for_id((int32_t)id,
-					target_team);
-		}
-
-		off += (size_t)((field_size + 3) & ~3);
-	}
-}
-
 /* Walks a finalized KMessage buffer and applies op to every embedded
  * vref id (B_NODE_REF_TYPE / B_REF_TYPE fields). Used to bump/drop the
  * kernel ref on each id so the vref outlives a mark teardown that
  * happens between queue_notification and the dispatch worker's send. */
-typedef bool (*nm_vref_id_op)(int32_t id);
+typedef bool (*nm_vref_id_op)(int32_t id, void *data);
 
 static int
-nm_walk_vref_ids_in_kmsg(const char *buffer, size_t size, nm_vref_id_op op)
+nm_walk_vref_ids_in_kmsg(const char *buffer, size_t size, nm_vref_id_op op,
+	void *data)
 {
 	size_t off;
 	int count = 0;
@@ -219,7 +185,7 @@ nm_walk_vref_ids_in_kmsg(const char *buffer, size_t size, nm_vref_id_op op)
 			int64_t id = *(const int64_t *)(vp + 4 + 8);
 
 			if (id >= 0 && id <= S32_MAX) {
-				if (op((int32_t)id))
+				if (op((int32_t)id, data))
 					count++;
 			}
 		}
@@ -228,15 +194,46 @@ nm_walk_vref_ids_in_kmsg(const char *buffer, size_t size, nm_vref_id_op op)
 	return count;
 }
 
-static bool nm_vref_acquire_op(int32_t id)
+static bool nm_vref_acquire_op(int32_t id, void *data)
 {
 	return nexus_vref_acquire_kernel_ref(id);
 }
 
-static bool nm_vref_drop_op(int32_t id)
+static bool nm_vref_drop_op(int32_t id, void *data)
 {
 	nexus_vref_drop_kernel_ref(id);
 	return true;
+}
+
+#define NM_MAX_CAPS 8
+
+struct nm_caps {
+	struct nexus_port_cap_in caps[NM_MAX_CAPS];
+	size_t count;
+};
+
+static bool nm_vref_cap_op(int32_t id, void *data)
+{
+	struct nm_caps *c = data;
+
+	if (c->count >= NM_MAX_CAPS)
+		return false;
+	c->caps[c->count].kind = NEXUS_PORT_CAP_VREF;
+	c->caps[c->count].vref_id = id;
+	c->caps[c->count].buffer_offset = 0;
+	c->caps[c->count]._pad = 0;
+	c->count++;
+	return true;
+}
+
+/* The receiver gets its slots through the port, keyed, or not at all. */
+static void nm_send_with_caps(port_id port, int32_t code, const char *buffer,
+	size_t size)
+{
+	struct nm_caps c = { .count = 0 };
+
+	nm_walk_vref_ids_in_kmsg(buffer, size, nm_vref_cap_op, &c);
+	nexus_write_port_with_caps(port, code, buffer, size, c.caps, c.count);
 }
 
 struct nexus_listener {
@@ -561,7 +558,7 @@ static void queue_notification_checked(struct kmsg_builder *msg,
 	memcpy(notif->buffer, msg->buffer, msg->size);
 
 	nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-		nm_vref_acquire_op);
+		nm_vref_acquire_op, NULL);
 
 	spin_lock_irqsave(&nm_dispatch_lock, flags);
 	over_cap = nm_dispatch_depth >= NM_DISPATCH_MAX_DEPTH;
@@ -573,7 +570,7 @@ static void queue_notification_checked(struct kmsg_builder *msg,
 
 	if (over_cap) {
 		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-			nm_vref_drop_op);
+			nm_vref_drop_op, NULL);
 		nm_notif_release(notif);
 		nm_warn("dispatch queue full (>%u); dropping notification\n",
 			NM_DISPATCH_MAX_DEPTH);
@@ -693,20 +690,18 @@ static void nm_dispatch_work(struct work_struct *w)
 
 		if (!nm_dispatch_check(notif)) {
 			nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-				nm_vref_drop_op);
+				nm_vref_drop_op, NULL);
 			nm_notif_release(notif);
 			continue;
 		}
 
-		nm_grant_vrefs_in_kmsg(notif->buffer, notif->size,
-			nexus_port_team_of(notif->port));
-		nexus_write_port(notif->port, B_NODE_MONITOR,
+		nm_send_with_caps(notif->port, B_NODE_MONITOR,
 			notif->buffer, notif->size);
 #if NEXUS_NM_DEBUG
 		atomic_inc(&stat_messages);
 #endif
 		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-			nm_vref_drop_op);
+			nm_vref_drop_op, NULL);
 		nm_notif_release(notif);
 	}
 
@@ -3244,7 +3239,7 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 	if (req.port < 0)
 		return -EINVAL;
 
-	/* Events and vref grants go to the port's owner: it must be the
+	/* Events and their vref caps go to the port's owner: it must be the
 	 * caller's own team, never a victim's. */
 	if (nexus_port_team_of((uint32_t)req.port) != current->tgid) {
 		nm_err("nexus_start_watching: port %d not owned by %d(%s)\n",
@@ -4316,7 +4311,7 @@ static void __exit nexus_node_monitor_exit(void)
 	spin_lock_irqsave(&nm_dispatch_lock, flags);
 	list_for_each_entry_safe(notif, tnotif, &nm_dispatch_queue, list) {
 		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-			nm_vref_drop_op);
+			nm_vref_drop_op, NULL);
 		list_del(&notif->list);
 		kfree(notif);
 	}
