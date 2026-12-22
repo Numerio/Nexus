@@ -65,6 +65,8 @@ int pns_uid_ns(struct pns_table* table, u32 uid, u32* out_id);
 int pns_create_session(struct pns_table* table, u32 uid, u64 key,
 			u32* out_id);
 int pns_join(struct pns_table* table, u32 id, u64 key, u32 uid);
+/* Whether the namespace exists and is a keyed session namespace. */
+int pns_is_keyed(struct pns_table* table, u32 id);
 int pns_gate(u32 port_ns, u32 team_ns);
 /* Id-op access on top of the namespace gate: PNS_OK, PNS_GATE_HIDDEN
  * (dead id), or PNS_ERR_DENIED (elevated port in a keyed session

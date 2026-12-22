@@ -306,11 +306,12 @@ void					nexus_port_team_teardown(struct nexus_team *team);
 long					nexus_port_find(struct nexus_team *team,
 							unsigned long arg);
 void					nexus_port_ns_attach_team(struct nexus_team *team,
-							const struct cred *cred);
+							const struct cred *cred, uint32_t parent_ns);
 bool					nexus_port_ns_enforced(void);
 long					nexus_ns_create(unsigned long arg);
 long					nexus_ns_join(struct nexus_team *team, unsigned long arg);
-long					nexus_ns_team_info(unsigned long arg);
+long					nexus_ns_team_info(struct nexus_team *caller,
+							unsigned long arg);
 long					nexus_port_create(struct nexus_team* team, unsigned long arg);
 long					nexus_get_next_port_for_team(unsigned long arg);
 long					nexus_port_close(struct nexus_port* port);

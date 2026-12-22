@@ -76,11 +76,13 @@ typedef int64_t bigtime_t;
 #define NEXUS_GET_NEXT_PORT_FOR_TEAM	_IOWR(NEXUS_MAGIC, 13, struct nexus_get_next_port)
 /* Port namespaces: NEXUS_NS_CREATE mints a keyed session namespace
  * (broker: janus at login); NEXUS_NS_JOIN moves the calling team into a
- * namespace it holds the key for. With the ns_enforce module parameter
- * set, every team starts in its uid namespace and port ids resolve only
- * inside the team's own namespace. NEXUS_NS_TEAM_INFO reports a team's
- * kernel-stamped uid, gid, namespace and elevation; the key is never
- * exposed. */
+ * namespace it holds the key for; both always work. A new team inherits
+ * its parent's namespace when that is a keyed one, and a team in a keyed
+ * namespace resolves port ids only inside it. With the ns_enforce module
+ * parameter set, every team otherwise starts in its uid namespace and
+ * also resolves ids only inside its own namespace. NEXUS_NS_TEAM_INFO
+ * reports a team's kernel-stamped uid, gid, namespace and elevation (id 0
+ * is the caller); the key is never exposed. */
 #define NEXUS_NS_CREATE        _IOWR(NEXUS_MAGIC, 55, struct nexus_ns_create)
 #define NEXUS_NS_JOIN          _IOW (NEXUS_MAGIC, 56, struct nexus_ns_join)
 #define NEXUS_NS_TEAM_INFO     _IOWR(NEXUS_MAGIC, 57, struct nexus_ns_team_info)

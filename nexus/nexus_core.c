@@ -439,11 +439,33 @@ void nexus_unregister_team_exit(nexus_team_notify_fn fn)
 }
 EXPORT_SYMBOL(nexus_unregister_team_exit);
 
-/* Caller holds nexus_main_lock. */
+/* Namespace of the team owning tgid, 0 when it has none. Caller holds
+ * nexus_main_lock. */
+static uint32_t nexus_team_ns_of(pid_t tgid)
+{
+	struct nexus_team *t = nexus_team_peek(tgid);
+
+	return t != NULL ? READ_ONCE(t->ns_id) : 0;
+}
+
+/* Tgid of a task's real parent. */
+static pid_t nexus_parent_tgid(struct task_struct *task)
+{
+	pid_t tgid;
+
+	rcu_read_lock();
+	tgid = rcu_dereference(task->real_parent)->tgid;
+	rcu_read_unlock();
+	return tgid;
+}
+
+/* Caller holds nexus_main_lock. parent_tgid is the creating team, whose
+ * keyed namespace the new team inherits. */
 static struct nexus_team* nexus_team_init_for(pid_t tgid,
-	const struct cred *cred)
+	const struct cred *cred, pid_t parent_tgid)
 {
 	struct nexus_team *team = nexus_team_peek(tgid);
+	uint32_t parent_ns = nexus_team_ns_of(parent_tgid);
 	unsigned long flags;
 	int ret;
 
@@ -451,7 +473,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 		/* A pre-created team has had no fd yet: the opener's own
 		 * cred is the one to stamp, not the creator's. */
 		if (team->open_count++ == 0)
-			nexus_port_ns_attach_team(team, cred);
+			nexus_port_ns_attach_team(team, cred, parent_ns);
 		pr_debug("nexus: tgid=%d open_count=%d (reuse)\n",
 			tgid, team->open_count);
 		return team;
@@ -467,7 +489,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 	mutex_init(&team->lock);
 	team->ports = RB_ROOT;
 	team->threads = RB_ROOT;
-	nexus_port_ns_attach_team(team, cred);
+	nexus_port_ns_attach_team(team, cred, parent_ns);
 
 	team->main_thread = nexus_thread_init(team, team->id, NULL);
 	if (team->main_thread == NULL) {
@@ -495,7 +517,8 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 /* Caller holds nexus_main_lock. */
 static struct nexus_team* nexus_team_init(void)
 {
-	return nexus_team_init_for(current->tgid, current_cred());
+	return nexus_team_init_for(current->tgid, current_cred(),
+		nexus_parent_tgid(current));
 }
 
 /* Caller holds nexus_main_lock. */
@@ -821,7 +844,8 @@ static long nexus_precreate_child_team(pid_t child_pid)
 	{
 		const struct cred *child_cred = get_task_cred(child_task);
 
-		child_team = nexus_team_init_for(child_task->tgid, child_cred);
+		child_team = nexus_team_init_for(child_task->tgid, child_cred,
+			current->tgid);
 		put_cred(child_cred);
 	}
 	if (child_team == NULL) {

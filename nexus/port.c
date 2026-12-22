@@ -187,9 +187,10 @@ static int nexus_port_publish(struct nexus_port *port)
 	return ret == port->id ? 0 : -ENOSPC;
 }
 
-/* Port id namespaces. Off by default: one global id space. With
- * ns_enforce=1 every team resolves ids only inside its own namespace;
- * fd handles (port_to_fd, FD-cap transport) bypass the gate. */
+/* Port id namespaces. Default: one global id space, except that a team in
+ * a keyed session namespace resolves ids only inside it. With ns_enforce=1
+ * every team, uid namespaces included, resolves ids only inside its own
+ * namespace. fd handles (port_to_fd, FD-cap transport) bypass the gate. */
 static bool nexus_ns_enforce;
 module_param(nexus_ns_enforce, bool, 0644);
 MODULE_PARM_DESC(nexus_ns_enforce,
@@ -200,15 +201,24 @@ static struct pns_table nexus_pns_table;
 static DEFINE_SPINLOCK(nexus_pns_lock);
 static bool nexus_pns_ready;
 
+static void nexus_pns_init_locked(void)
+{
+	if (!nexus_pns_ready) {
+		pns_table_init(&nexus_pns_table);
+		nexus_pns_ready = true;
+	}
+}
+
 bool nexus_port_ns_enforced(void)
 {
 	return nexus_ns_enforce;
 }
 
-/* Stamp a new team's cred and place it in its uid namespace. Called under
- * nexus_main_lock. */
+/* Stamp a new team's cred and place it: in the parent's namespace when
+ * that is a keyed session namespace, else in its uid namespace under
+ * ns_enforce, else in none. Called under nexus_main_lock. */
 void nexus_port_ns_attach_team(struct nexus_team *team,
-	const struct cred *cred)
+	const struct cred *cred, u32 parent_ns)
 {
 	unsigned long flags;
 	u32 uid = from_kuid(&init_user_ns, cred->uid);
@@ -218,18 +228,13 @@ void nexus_port_ns_attach_team(struct nexus_team *team,
 	team->gid = from_kgid(&init_user_ns, cred->gid);
 	team->elevated = (uid == 0);
 
-	if (!nexus_ns_enforce) {
-		WRITE_ONCE(team->ns_id, 0);
-		return;
-	}
-
 	spin_lock_irqsave(&nexus_pns_lock, flags);
-	if (!nexus_pns_ready) {
-		pns_table_init(&nexus_pns_table);
-		nexus_pns_ready = true;
-	}
-	if (pns_uid_ns(&nexus_pns_table, uid, &ns_id) == PNS_OK)
-		WRITE_ONCE(team->ns_id, ns_id);
+	nexus_pns_init_locked();
+	if (parent_ns != 0 && pns_is_keyed(&nexus_pns_table, parent_ns))
+		ns_id = parent_ns;
+	else if (nexus_ns_enforce)
+		pns_uid_ns(&nexus_pns_table, uid, &ns_id);
+	WRITE_ONCE(team->ns_id, ns_id);
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 }
 
@@ -246,18 +251,10 @@ long nexus_ns_create(unsigned long arg)
 	data.id = 0;
 	data.key = 0;
 
-	if (!nexus_ns_enforce) {
-		data.ret = B_NOT_ALLOWED;
-		goto out;
-	}
-
 	data.key = get_random_u64();
 
 	spin_lock_irqsave(&nexus_pns_lock, flags);
-	if (!nexus_pns_ready) {
-		pns_table_init(&nexus_pns_table);
-		nexus_pns_ready = true;
-	}
+	nexus_pns_init_locked();
 	status = pns_create_session(&nexus_pns_table,
 		from_kuid(&init_user_ns, current_uid()), data.key, &data.id);
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
@@ -276,7 +273,6 @@ long nexus_ns_create(unsigned long arg)
 	if (status != PNS_OK)
 		data.key = 0;
 
-out:
 	if (copy_to_user((struct __user nexus_ns_create*)arg, &data,
 			sizeof(data)))
 		return -EFAULT;
@@ -293,16 +289,8 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 			sizeof(data)))
 		return -EFAULT;
 
-	if (!nexus_ns_enforce) {
-		data.ret = B_NOT_ALLOWED;
-		goto out;
-	}
-
 	spin_lock_irqsave(&nexus_pns_lock, flags);
-	if (!nexus_pns_ready) {
-		pns_table_init(&nexus_pns_table);
-		nexus_pns_ready = true;
-	}
+	nexus_pns_init_locked();
 	status = pns_join(&nexus_pns_table, data.id, data.key,
 		from_kuid(&init_user_ns, current_uid()));
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
@@ -320,14 +308,13 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 		break;
 	}
 
-out:
 	if (copy_to_user((struct __user nexus_ns_join*)arg, &data,
 			sizeof(data)))
 		return -EFAULT;
 	return 0;
 }
 
-long nexus_ns_team_info(unsigned long arg)
+long nexus_ns_team_info(struct nexus_team *caller, unsigned long arg)
 {
 	struct nexus_ns_team_info data;
 	struct nexus_team *target;
@@ -341,7 +328,8 @@ long nexus_ns_team_info(unsigned long arg)
 	data.ns_id = 0;
 	data.elevated = 0;
 
-	target = nexus_find_team(data.id);
+	/* Team id 0 is the caller. */
+	target = nexus_find_team(data.id == 0 ? caller->id : data.id);
 	if (target == NULL) {
 		data.ret = B_BAD_VALUE;
 	} else {
@@ -359,18 +347,28 @@ long nexus_ns_team_info(unsigned long arg)
 	return 0;
 }
 
-/* Whether the team's id verbs may see the port. Under enforcement a port
- * outside the caller's namespace, or an elevated session port the caller
- * may not reach, is indistinguishable from a dead id. */
+/* Whether the team's id verbs may see the port. For an enforced team or
+ * one in a keyed namespace, a port outside the caller's namespace, or an
+ * elevated session port the caller may not reach, is indistinguishable
+ * from a dead id. */
 static bool nexus_port_visible(struct nexus_port *port,
 	struct nexus_team *team)
 {
 	unsigned long flags;
 	int access;
 
-	if (!nexus_ns_enforce)
-		return true;
-	if (port->ns_id != READ_ONCE(team->ns_id))
+	u32 team_ns = READ_ONCE(team->ns_id);
+
+	if (!nexus_ns_enforce) {
+		if (team_ns == 0)
+			return true;
+		spin_lock_irqsave(&nexus_pns_lock, flags);
+		access = pns_is_keyed(&nexus_pns_table, team_ns);
+		spin_unlock_irqrestore(&nexus_pns_lock, flags);
+		if (!access)
+			return true;
+	}
+	if (port->ns_id != team_ns)
 		return false;
 	if (!port->elevated)
 		return true;
@@ -2106,7 +2104,7 @@ long nexus_port_dispatch(struct nexus_team *team, unsigned int cmd,
 	case NEXUS_NS_JOIN:
 		return nexus_ns_join(team, arg);
 	case NEXUS_NS_TEAM_INFO:
-		return nexus_ns_team_info(arg);
+		return nexus_ns_team_info(team, arg);
 	default:
 		return -ENOTTY;
 	}

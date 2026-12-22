@@ -96,6 +96,15 @@ pns_join(struct pns_table* table, u32 id, u64 key, u32 uid)
 
 
 int
+pns_is_keyed(struct pns_table* table, u32 id)
+{
+	struct pns_namespace* ns = pns_lookup(table, id);
+
+	return ns != NULL && ns->key != 0;
+}
+
+
+int
 pns_gate(u32 port_ns, u32 team_ns)
 {
 	if (port_ns == team_ns)
