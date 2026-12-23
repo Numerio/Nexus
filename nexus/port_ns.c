@@ -20,24 +20,6 @@ pns_table_init(struct pns_table* table)
 }
 
 
-static int
-pns_alloc_slot(struct pns_table* table, u32 uid, u64 key, u32* out_id)
-{
-	u32 i;
-
-	for (i = 0; i < PNS_MAX_NAMESPACES; i++) {
-		if (table->slots[i].id == 0) {
-			table->slots[i].id = i + 1;
-			table->slots[i].owner_uid = uid;
-			table->slots[i].key = key;
-			*out_id = i + 1;
-			return PNS_OK;
-		}
-	}
-	return PNS_ERR_FULL;
-}
-
-
 static struct pns_namespace*
 pns_lookup(struct pns_table* table, u32 id)
 {
@@ -46,6 +28,59 @@ pns_lookup(struct pns_table* table, u32 id)
 	if (table->slots[id - 1].id != id)
 		return NULL;
 	return &table->slots[id - 1];
+}
+
+
+static int
+pns_alloc_slot(struct pns_table* table, u32 uid, u64 key, u32 parent,
+	int check_quota, u32* out_id)
+{
+	struct pns_namespace* p = NULL;
+	u32 i, depth = 1, free_slots = 0, first_free = 0, by_uid = 0;
+	u32 by_parent = 0;
+
+	if (parent != 0) {
+		p = pns_lookup(table, parent);
+		if (p == NULL)
+			return PNS_ERR_NOT_FOUND;
+		depth = p->depth + 1;
+	}
+	if (depth > PNS_MAX_DEPTH)
+		return PNS_ERR_DEPTH;
+
+	for (i = 0; i < PNS_MAX_NAMESPACES; i++) {
+		struct pns_namespace* s = &table->slots[i];
+
+		if (s->id == 0) {
+			if (free_slots++ == 0)
+				first_free = i;
+			continue;
+		}
+		if (s->owner_uid == uid)
+			by_uid++;
+		if (s->parent == parent)
+			by_parent++;
+	}
+	if (free_slots == 0)
+		return PNS_ERR_FULL;
+	if (check_quota) {
+		/* The last slots belong to uid 0; running into them is a
+		 * quota hit, not table exhaustion. */
+		if (uid != 0 && (free_slots <= PNS_RESERVED_SLOTS
+				|| by_uid >= PNS_QUOTA_UID))
+			return PNS_ERR_QUOTA;
+		if (by_parent >= PNS_QUOTA_PARENT)
+			return PNS_ERR_QUOTA;
+	}
+
+	i = first_free;
+	table->slots[i].id = i + 1;
+	table->slots[i].owner_uid = uid;
+	table->slots[i].key = key;
+	table->slots[i].parent = parent;
+	table->slots[i].depth = depth;
+	*out_id = i + 1;
+	return PNS_OK;
 }
 
 
@@ -61,26 +96,29 @@ pns_uid_ns(struct pns_table* table, u32 uid, u32* out_id)
 			return PNS_OK;
 		}
 	}
-	return pns_alloc_slot(table, uid, 0, out_id);
+	return pns_alloc_slot(table, uid, 0, 0, 0, out_id);
 }
 
 
 int
-pns_create_session(struct pns_table* table, u32 uid, u64 key, u32* out_id)
+pns_create_session(struct pns_table* table, u32 uid, u64 key, u32 parent,
+	u32* out_id)
 {
 	if (key == 0)
 		return PNS_ERR_INVALID;
-	return pns_alloc_slot(table, uid, key, out_id);
+	return pns_alloc_slot(table, uid, key, parent, 1, out_id);
 }
 
 
 int
-pns_join(struct pns_table* table, u32 id, u64 key, u32 uid)
+pns_join(struct pns_table* table, u32 id, u64 key, u32 uid, u32 caller_ns)
 {
 	struct pns_namespace* ns = pns_lookup(table, id);
 
 	if (ns == NULL)
 		return PNS_ERR_NOT_FOUND;
+	if (id != caller_ns && ns->parent != caller_ns)
+		return PNS_ERR_DENIED;
 
 	if (ns->key == 0) {
 		/* Keyless uid namespace: own uid only, and no token
@@ -92,6 +130,24 @@ pns_join(struct pns_table* table, u32 id, u64 key, u32 uid)
 			return PNS_ERR_DENIED;
 	}
 	return PNS_OK;
+}
+
+
+u32
+pns_parent(struct pns_table* table, u32 id)
+{
+	struct pns_namespace* ns = pns_lookup(table, id);
+
+	return ns != NULL ? ns->parent : 0;
+}
+
+
+u32
+pns_depth(struct pns_table* table, u32 id)
+{
+	struct pns_namespace* ns = pns_lookup(table, id);
+
+	return ns != NULL ? ns->depth : 0;
 }
 
 
@@ -114,21 +170,39 @@ pns_gate(u32 port_ns, u32 team_ns)
 
 
 int
+pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth, u32 team_ns)
+{
+	u32 cur = team_ns, d;
+
+	if (port_ns == team_ns)
+		return PNS_GATE_VISIBLE;
+	for (d = 1; d <= svc_depth && d <= PNS_MAX_DEPTH && cur != 0; d++) {
+		cur = pns_parent(table, cur);
+		if (cur == port_ns)
+			return PNS_GATE_VISIBLE;
+	}
+	return PNS_GATE_HIDDEN;
+}
+
+
+int
 pns_port_access(struct pns_table* table, u32 port_ns, int port_elevated,
-	u32 team_ns, int team_elevated)
+	u32 svc_depth, u32 team_ns, int team_elevated)
 {
 	struct pns_namespace* ns;
-	int gate = pns_gate(port_ns, team_ns);
+	int gate = pns_gate_edge(table, port_ns, svc_depth, team_ns);
 
 	if (gate != PNS_GATE_VISIBLE)
 		return gate;
 	if (!port_elevated)
 		return PNS_OK;
-	/* Only keyed session namespaces carry the elevation rule; a
-	 * keyless uid namespace holds the exposed system services. */
-	ns = pns_lookup(table, port_ns);
-	if (ns == NULL || ns->key == 0)
-		return PNS_OK;
+	if (port_ns == team_ns) {
+		/* Only keyed session namespaces carry the elevation rule; a
+		 * keyless uid namespace holds the exposed system services. */
+		ns = pns_lookup(table, port_ns);
+		if (ns == NULL || ns->key == 0)
+			return PNS_OK;
+	}
 	if (!team_elevated)
 		return PNS_ERR_DENIED;
 	return PNS_OK;

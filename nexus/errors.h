@@ -26,6 +26,9 @@
 #define B_INTERRUPTED				-EINTR
 
 #define B_BAD_ADDRESS				-EFAULT
+/* Namespace quota or nesting limit hit; the table itself is not full. */
+#define B_NS_QUOTA					-EDQUOT
+#define B_NS_TOO_DEEP				-ELOOP
 #define B_NOT_ALLOWED				(B_GENERAL_ERROR_BASE + 16)
 
 #define B_ERROR						(-1)

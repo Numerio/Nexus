@@ -238,7 +238,7 @@ void nexus_port_ns_attach_team(struct nexus_team *team,
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 }
 
-long nexus_ns_create(unsigned long arg)
+long nexus_ns_create(struct nexus_team *team, unsigned long arg)
 {
 	struct nexus_ns_create data;
 	unsigned long flags;
@@ -250,13 +250,16 @@ long nexus_ns_create(unsigned long arg)
 
 	data.id = 0;
 	data.key = 0;
+	data.flags = 0;
+	data.parent = READ_ONCE(team->ns_id);
 
 	data.key = get_random_u64();
 
 	spin_lock_irqsave(&nexus_pns_lock, flags);
 	nexus_pns_init_locked();
 	status = pns_create_session(&nexus_pns_table,
-		from_kuid(&init_user_ns, current_uid()), data.key, &data.id);
+		from_kuid(&init_user_ns, current_uid()), data.key, data.parent,
+		&data.id);
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 
 	switch (status) {
@@ -265,6 +268,12 @@ long nexus_ns_create(unsigned long arg)
 		break;
 	case PNS_ERR_FULL:
 		data.ret = B_NO_MORE_PORTS;
+		break;
+	case PNS_ERR_QUOTA:
+		data.ret = B_NS_QUOTA;
+		break;
+	case PNS_ERR_DEPTH:
+		data.ret = B_NS_TOO_DEEP;
 		break;
 	default:
 		data.ret = B_BAD_VALUE;
@@ -292,7 +301,8 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 	spin_lock_irqsave(&nexus_pns_lock, flags);
 	nexus_pns_init_locked();
 	status = pns_join(&nexus_pns_table, data.id, data.key,
-		from_kuid(&init_user_ns, current_uid()));
+		from_kuid(&init_user_ns, current_uid()),
+		READ_ONCE(team->ns_id));
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 
 	switch (status) {
@@ -347,6 +357,46 @@ long nexus_ns_team_info(struct nexus_team *caller, unsigned long arg)
 	return 0;
 }
 
+long nexus_ns_team_info2(struct nexus_team *caller, unsigned long arg)
+{
+	struct nexus_ns_team_info2 data;
+	struct nexus_team *target;
+	unsigned long flags;
+
+	if (copy_from_user(&data, (struct __user nexus_ns_team_info2*)arg,
+			sizeof(data)))
+		return -EFAULT;
+
+	data.uid = 0;
+	data.gid = 0;
+	data.ns_id = 0;
+	data.elevated = 0;
+	data.parent_ns = 0;
+	data.depth = 0;
+
+	target = nexus_find_team(data.id == 0 ? caller->id : data.id);
+	if (target == NULL) {
+		data.ret = B_BAD_VALUE;
+	} else {
+		data.uid = target->uid;
+		data.gid = target->gid;
+		data.ns_id = READ_ONCE(target->ns_id);
+		data.elevated = target->elevated ? 1 : 0;
+		spin_lock_irqsave(&nexus_pns_lock, flags);
+		nexus_pns_init_locked();
+		data.parent_ns = pns_parent(&nexus_pns_table, data.ns_id);
+		data.depth = pns_depth(&nexus_pns_table, data.ns_id);
+		spin_unlock_irqrestore(&nexus_pns_lock, flags);
+		data.ret = B_OK;
+		nexus_team_put(target);
+	}
+
+	if (copy_to_user((struct __user nexus_ns_team_info2*)arg, &data,
+			sizeof(data)))
+		return -EFAULT;
+	return 0;
+}
+
 /* Whether the team's id verbs may see the port. For an enforced team or
  * one in a keyed namespace, a port outside the caller's namespace, or an
  * elevated session port the caller may not reach, is indistinguishable
@@ -368,14 +418,13 @@ static bool nexus_port_visible(struct nexus_port *port,
 		if (!access)
 			return true;
 	}
-	if (port->ns_id != team_ns)
-		return false;
-	if (!port->elevated)
+	/* Same-namespace ports need no table walk unless elevated. */
+	if (port->ns_id == team_ns && !port->elevated)
 		return true;
 
 	spin_lock_irqsave(&nexus_pns_lock, flags);
 	access = pns_port_access(&nexus_pns_table, port->ns_id,
-		port->elevated, READ_ONCE(team->ns_id), team->elevated);
+		port->elevated, port->svc_depth, team_ns, team->elevated);
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 	return access == PNS_OK;
 }
@@ -407,6 +456,37 @@ static struct nexus_port *nexus_port_lookup_in(struct nexus_team *team,
 		port = NULL;
 	}
 	return port;
+}
+
+long nexus_port_set_visible(struct nexus_team *team, unsigned long arg)
+{
+	struct nexus_port_set_visible data;
+	struct nexus_port *port;
+	unsigned long flags;
+
+	if (copy_from_user(&data, (struct __user nexus_port_set_visible*)arg,
+			sizeof(data)))
+		return -EFAULT;
+
+	port = nexus_port_lookup_in(team, data.id);
+	if (port == NULL) {
+		data.ret = B_BAD_PORT_ID;
+	} else if (port->creator != team->id && port->team_id != team->id) {
+		data.ret = B_NOT_ALLOWED;
+	} else if (data.depth > PNS_MAX_DEPTH) {
+		data.ret = B_BAD_VALUE;
+	} else {
+		spin_lock_irqsave(&nexus_port_idr_lock, flags);
+		port->svc_depth = data.depth;
+		spin_unlock_irqrestore(&nexus_port_idr_lock, flags);
+		data.ret = B_OK;
+	}
+	nexus_port_put(port);
+
+	if (copy_to_user((struct __user nexus_port_set_visible*)arg, &data,
+			sizeof(data)))
+		return -EFAULT;
+	return 0;
 }
 
 void nexus_port_put(struct nexus_port *port)
@@ -2100,11 +2180,15 @@ long nexus_port_dispatch(struct nexus_team *team, unsigned int cmd,
 	case NEXUS_GET_NEXT_PORT_FOR_TEAM:
 		return nexus_get_next_port_for_team(arg);
 	case NEXUS_NS_CREATE:
-		return nexus_ns_create(arg);
+		return nexus_ns_create(team, arg);
 	case NEXUS_NS_JOIN:
 		return nexus_ns_join(team, arg);
 	case NEXUS_NS_TEAM_INFO:
 		return nexus_ns_team_info(team, arg);
+	case NEXUS_NS_TEAM_INFO2:
+		return nexus_ns_team_info2(team, arg);
+	case NEXUS_PORT_SET_VISIBLE:
+		return nexus_port_set_visible(team, arg);
 	default:
 		return -ENOTTY;
 	}

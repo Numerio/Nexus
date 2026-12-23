@@ -205,6 +205,9 @@ struct nexus_port {
 	 * of a keyed session namespace are denied to non-elevated teams. */
 	uint32_t				ns_id;
 	bool					elevated;
+	/* Descendant edges that may see this port (NEXUS_PORT_SET_VISIBLE),
+	 * guarded by nexus_port_idr_lock. */
+	uint32_t				svc_depth;
 
 	bool					is_open;
 	/* Unpublished by PORT_DELETE: waiters must give up. */
@@ -308,7 +311,11 @@ long					nexus_port_find(struct nexus_team *team,
 void					nexus_port_ns_attach_team(struct nexus_team *team,
 							const struct cred *cred, uint32_t parent_ns);
 bool					nexus_port_ns_enforced(void);
-long					nexus_ns_create(unsigned long arg);
+long					nexus_ns_create(struct nexus_team *team, unsigned long arg);
+long					nexus_ns_team_info2(struct nexus_team *caller,
+							unsigned long arg);
+long					nexus_port_set_visible(struct nexus_team *team,
+							unsigned long arg);
 long					nexus_ns_join(struct nexus_team *team, unsigned long arg);
 long					nexus_ns_team_info(struct nexus_team *caller,
 							unsigned long arg);

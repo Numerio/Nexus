@@ -74,9 +74,15 @@ typedef int64_t bigtime_t;
 #define NEXUS_PORT_READ_FDS      _IOWR(NEXUS_MAGIC, 40, struct nexus_port_read_fds)
 #define NEXUS_PORT_FIND          _IOWR(NEXUS_MAGIC, 12, struct nexus_port_find_req)
 #define NEXUS_GET_NEXT_PORT_FOR_TEAM	_IOWR(NEXUS_MAGIC, 13, struct nexus_get_next_port)
-/* Port namespaces: NEXUS_NS_CREATE mints a keyed session namespace
- * (broker: janus at login); NEXUS_NS_JOIN moves the calling team into a
- * namespace it holds the key for; both always work. A new team inherits
+/* Port namespaces form a tree. NEXUS_NS_CREATE mints a keyed namespace as
+ * a child of the caller's own (the parent is never taken from userspace;
+ * at most 8 deep, per-uid and per-parent quota, B_NS_QUOTA when hit);
+ * NEXUS_NS_JOIN moves the calling team into its own namespace or a direct
+ * child it holds the key for; both always work. A team sees only the
+ * ports of its own namespace, plus ports of an ancestor flagged with
+ * NEXUS_PORT_SET_VISIBLE for that many edges (elevation still applies).
+ * An older client that never flags a port and joins from the root sees the
+ * flat behaviour it had before. A new team inherits
  * its parent's namespace when that is a keyed one, and a team in a keyed
  * namespace resolves port ids only inside it. With the ns_enforce module
  * parameter set, every team otherwise starts in its uid namespace and
@@ -86,6 +92,11 @@ typedef int64_t bigtime_t;
 #define NEXUS_NS_CREATE        _IOWR(NEXUS_MAGIC, 55, struct nexus_ns_create)
 #define NEXUS_NS_JOIN          _IOW (NEXUS_MAGIC, 56, struct nexus_ns_join)
 #define NEXUS_NS_TEAM_INFO     _IOWR(NEXUS_MAGIC, 57, struct nexus_ns_team_info)
+/* As NS_TEAM_INFO, plus the parent namespace and the nesting depth. */
+#define NEXUS_NS_TEAM_INFO2    _IOWR(NEXUS_MAGIC, 58, struct nexus_ns_team_info2)
+/* Let descendant namespaces up to `depth` edges below the port's own see
+ * it (0 = own namespace only). Only the port's owning team may set it. */
+#define NEXUS_PORT_SET_VISIBLE _IOWR(NEXUS_MAGIC, 59, struct nexus_port_set_visible)
 
 
 #define NEXUS_VREF_MAGIC	'V'
@@ -288,8 +299,14 @@ struct nexus_port_write_caps {
 struct nexus_ns_create {
 	/* out: kernel-minted session token, unforgeable */
 	uint32_t		id;
+	/* out: the caller's namespace at creation. Both extra fields sit in
+	 * former padding, so size and offsets are unchanged; the kernel never
+	 * reads them. */
+	uint32_t		parent;
 	uint64_t		key;
 	int32_t			ret;
+	/* out: reserved, 0 */
+	uint32_t		flags;
 };
 
 struct nexus_ns_join {
@@ -307,6 +324,26 @@ struct nexus_ns_team_info {
 	uint32_t		gid;
 	uint32_t		ns_id;
 	int32_t			elevated;
+	int32_t			ret;
+};
+
+struct nexus_ns_team_info2 {
+	/* in */
+	int32_t			id;
+	/* out: kernel-stamped, never the key */
+	uint32_t		uid;
+	uint32_t		gid;
+	uint32_t		ns_id;
+	int32_t			elevated;
+	uint32_t		parent_ns;
+	uint32_t		depth;
+	int32_t			ret;
+};
+
+struct nexus_port_set_visible {
+	int32_t			id;
+	uint32_t		depth;
+	/* out */
 	int32_t			ret;
 };
 

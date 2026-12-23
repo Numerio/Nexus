@@ -16,6 +16,13 @@
  * port are denied to non-elevated teams of the same keyed namespace
  * (pns_port_access). Keyless uid namespaces are not elevation-gated, that is
  * where the exposed services (registrar) live.
+ *
+ * Namespaces form a tree (parent 0 = the root, which holds ports of teams
+ * with no namespace). A team sees only ports of its own namespace, plus
+ * ports of an ancestor namespace flagged service-visible for at least the
+ * number of edges between them; that path still honours elevation. Sibling
+ * and descendant namespaces are never visible. A namespace is joined only
+ * from its own namespace or its direct parent.
  */
 
 #ifndef _NEXUS_PORT_NS_H
@@ -36,11 +43,19 @@ typedef uint64_t u64;
 #endif
 
 #define PNS_MAX_NAMESPACES	4096
+#define PNS_MAX_DEPTH		8
+/* Per creating uid (uid 0 exempt, it is the broker) and per parent. */
+#define PNS_QUOTA_UID		64
+#define PNS_QUOTA_PARENT	256
+/* Slots only uid 0 may take, so a cell cannot starve the broker. */
+#define PNS_RESERVED_SLOTS	64
 
 struct pns_namespace {
 	u32	id;		/* 0 = free slot; else slot index + 1 */
 	u32	owner_uid;	/* creator uid */
 	u64	key;		/* 0 = uid namespace; else session token */
+	u32	parent;		/* 0 = root */
+	u32	depth;		/* 1 = child of the root */
 };
 
 struct pns_table {
@@ -53,6 +68,8 @@ enum {
 	PNS_ERR_INVALID		= -2,	/* bad key shape (e.g. session key 0) */
 	PNS_ERR_DENIED		= -3,	/* key or uid mismatch on join */
 	PNS_ERR_FULL		= -4,	/* table exhausted */
+	PNS_ERR_QUOTA		= -5,	/* per-uid or per-parent quota hit */
+	PNS_ERR_DEPTH		= -6,	/* nesting deeper than PNS_MAX_DEPTH */
 };
 
 enum {
@@ -63,16 +80,28 @@ enum {
 void pns_table_init(struct pns_table* table);
 int pns_uid_ns(struct pns_table* table, u32 uid, u32* out_id);
 int pns_create_session(struct pns_table* table, u32 uid, u64 key,
-			u32* out_id);
-int pns_join(struct pns_table* table, u32 id, u64 key, u32 uid);
+			u32 parent, u32* out_id);
+/* caller_ns is the joining team's current namespace: only that one or a
+ * direct child may be joined. */
+int pns_join(struct pns_table* table, u32 id, u64 key, u32 uid,
+			u32 caller_ns);
+/* Parent and depth of a namespace; 0 for the root or an unknown id. */
+u32 pns_parent(struct pns_table* table, u32 id);
+u32 pns_depth(struct pns_table* table, u32 id);
 /* Whether the namespace exists and is a keyed session namespace. */
 int pns_is_keyed(struct pns_table* table, u32 id);
 int pns_gate(u32 port_ns, u32 team_ns);
-/* Id-op access on top of the namespace gate: PNS_OK, PNS_GATE_HIDDEN
- * (dead id), or PNS_ERR_DENIED (elevated port in a keyed session
- * namespace, plain caller). Ports in keyless uid namespaces are the
- * system's deliberately exposed surface and are not elevation-gated. */
+/* Gate with the ancestor rule: visible in the same namespace, or when
+ * team_ns is a descendant of port_ns at most svc_depth edges down. */
+int pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth,
+			u32 team_ns);
+/* Id-op access on top of the gate: PNS_OK, PNS_GATE_HIDDEN (dead id), or
+ * PNS_ERR_DENIED (elevated port, plain caller). In the team's own
+ * namespace the elevation rule applies to keyed session namespaces only
+ * (keyless uid namespaces are the system's deliberately exposed surface);
+ * across an ancestor edge it always applies. */
 int pns_port_access(struct pns_table* table, u32 port_ns,
-			int port_elevated, u32 team_ns, int team_elevated);
+			int port_elevated, u32 svc_depth, u32 team_ns,
+			int team_elevated);
 
 #endif /* _NEXUS_PORT_NS_H */
