@@ -439,13 +439,15 @@ void nexus_unregister_team_exit(nexus_team_notify_fn fn)
 }
 EXPORT_SYMBOL(nexus_unregister_team_exit);
 
-/* Namespace of the team owning tgid, 0 when it has none. Caller holds
- * nexus_main_lock. */
-static uint32_t nexus_team_ns_of(pid_t tgid)
+/* Capture the creating team's namespace and elevation in the new team.
+ * Caller holds nexus_main_lock. */
+static void nexus_team_stash_parent(struct nexus_team *team, pid_t parent_tgid)
 {
-	struct nexus_team *t = nexus_team_peek(tgid);
+	struct nexus_team *parent = nexus_team_peek(parent_tgid);
 
-	return t != NULL ? READ_ONCE(t->ns_id) : 0;
+	team->fork_has_parent = parent != NULL;
+	team->fork_ns = parent != NULL ? READ_ONCE(parent->ns_id) : 0;
+	team->fork_elevated = parent != NULL && parent->elevated;
 }
 
 /* Tgid of a task's real parent. */
@@ -460,12 +462,12 @@ static pid_t nexus_parent_tgid(struct task_struct *task)
 }
 
 /* Caller holds nexus_main_lock. parent_tgid is the creating team, whose
- * keyed namespace the new team inherits. */
+ * namespace and elevation the new team inherits; a pre-created team
+ * keeps what was captured at creation. */
 static struct nexus_team* nexus_team_init_for(pid_t tgid,
 	const struct cred *cred, pid_t parent_tgid)
 {
 	struct nexus_team *team = nexus_team_peek(tgid);
-	uint32_t parent_ns = nexus_team_ns_of(parent_tgid);
 	unsigned long flags;
 	int ret;
 
@@ -473,7 +475,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 		/* A pre-created team has had no fd yet: the opener's own
 		 * cred is the one to stamp, not the creator's. */
 		if (team->open_count++ == 0)
-			nexus_port_ns_attach_team(team, cred, parent_ns);
+			nexus_port_ns_attach_team(team, cred);
 		pr_debug("nexus: tgid=%d open_count=%d (reuse)\n",
 			tgid, team->open_count);
 		return team;
@@ -489,7 +491,8 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 	mutex_init(&team->lock);
 	team->ports = RB_ROOT;
 	team->threads = RB_ROOT;
-	nexus_port_ns_attach_team(team, cred, parent_ns);
+	nexus_team_stash_parent(team, parent_tgid);
+	nexus_port_ns_attach_team(team, cred);
 
 	team->main_thread = nexus_thread_init(team, team->id, NULL);
 	if (team->main_thread == NULL) {

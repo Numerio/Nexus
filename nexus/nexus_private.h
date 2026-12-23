@@ -106,6 +106,14 @@ struct nexus_team {
 	uint32_t				gid;
 	bool					elevated;
 
+	/* The creating team's namespace and elevation, captured when the
+	 * team record is made (fork pre-creation) and used at first open, so
+	 * a parent that exits or moves in between changes nothing. Guarded
+	 * by nexus_main_lock. */
+	uint32_t				fork_ns;
+	bool					fork_elevated;
+	bool					fork_has_parent;
+
 	struct nexus_thread*	main_thread;
 };
 
@@ -309,7 +317,7 @@ void					nexus_port_team_teardown(struct nexus_team *team);
 long					nexus_port_find(struct nexus_team *team,
 							unsigned long arg);
 void					nexus_port_ns_attach_team(struct nexus_team *team,
-							const struct cred *cred, uint32_t parent_ns);
+							const struct cred *cred);
 bool					nexus_port_ns_enforced(void);
 long					nexus_ns_create(struct nexus_team *team, unsigned long arg);
 long					nexus_ns_team_info2(struct nexus_team *caller,
