@@ -88,12 +88,14 @@ static struct nexus_area *find_area_by_id(area_id id)
 	return NULL;
 }
 
-static struct nexus_area *find_area_by_name(const char *name)
+static struct nexus_area *find_area_by_name(const char *name, uint32_t ns)
 {
 	struct nexus_area *area;
 	int bkt;
 
 	hash_for_each(area_hashmap, bkt, area, node) {
+		if (!nexus_ns_object_visible(ns, area->ns_id))
+			continue;
 		if (strncmp(area->name, name, B_OS_NAME_LENGTH) == 0)
 			return area;
 	}
@@ -168,6 +170,7 @@ static long nexus_area_create(struct nexus_area_create __user *arg)
 	area->protection = create.protection;
 	area->kind = create.kind;
 	area->team = current->tgid;
+	area->ns_id = nexus_team_ns_of_tgid(current->tgid);
 
 	mutex_lock(&area_lock);
 	hash_add(area_hashmap, &area->node, area->id);
@@ -197,16 +200,19 @@ static long nexus_area_clone(struct nexus_area_clone __user *arg)
 	int fd;
 	int id;
 	int source_id;
+	uint32_t ns;
 
 	if (copy_from_user(&clone, arg, sizeof(clone)))
 		return -EFAULT;
+
+	ns = nexus_team_ns_of_tgid(current->tgid);
 
 	/* Hold area_lock only long enough to pin the source file and copy
 	 * its fields. */
 	mutex_lock(&area_lock);
 
 	source = find_area_by_id(clone.source);
-	if (!source) {
+	if (!source || !nexus_ns_object_visible(ns, source->ns_id)) {
 		mutex_unlock(&area_lock);
 		clone.ret = B_BAD_VALUE;
 		goto out_copy;
@@ -259,6 +265,7 @@ static long nexus_area_clone(struct nexus_area_clone __user *arg)
 	area->kind = source_kind;
 	area->protection = clone.protection;
 	area->team = current->tgid;
+	area->ns_id = ns;
 
 	pr_debug("nexus_area: cloned area %d from %d\n", area->id, source_id);
 
@@ -321,15 +328,17 @@ static long nexus_area_find(struct nexus_area_find __user *arg)
 {
 	struct nexus_area_find find;
 	struct nexus_area *area;
+	uint32_t ns;
 
 	if (copy_from_user(&find, arg, sizeof(find)))
 		return -EFAULT;
 
 	find.name[B_OS_NAME_LENGTH - 1] = '\0';
+	ns = nexus_team_ns_of_tgid(current->tgid);
 
 	mutex_lock(&area_lock);
 
-	area = find_area_by_name(find.name);
+	area = find_area_by_name(find.name, ns);
 	if (!area) {
 		find.ret = B_NAME_NOT_FOUND;
 	} else {
@@ -350,14 +359,16 @@ static long nexus_area_get_info(struct nexus_area_get_info __user *arg)
 {
 	struct nexus_area_get_info info;
 	struct nexus_area *area;
+	uint32_t ns;
 
 	if (copy_from_user(&info, arg, sizeof(info)))
 		return -EFAULT;
 
+	ns = nexus_team_ns_of_tgid(current->tgid);
 	mutex_lock(&area_lock);
 
 	area = find_area_by_id(info.area);
-	if (!area) {
+	if (!area || !nexus_ns_object_visible(ns, area->ns_id)) {
 		info.ret = B_BAD_VALUE;
 	} else {
 		strscpy(info.name, area->name, B_OS_NAME_LENGTH);
@@ -381,9 +392,13 @@ static long nexus_area_transfer(struct nexus_area_transfer __user *arg)
 	struct nexus_area_transfer tr;
 	struct nexus_area *source, *target_area;
 	struct file *file;
+	uint32_t ns, target_ns;
 
 	if (copy_from_user(&tr, arg, sizeof(tr)))
 		return -EFAULT;
+
+	ns = nexus_team_ns_of_tgid(current->tgid);
+	target_ns = nexus_team_ns_of_tgid(tr.target);
 
 	struct pid *target_pid = find_get_pid(tr.target);
 	if (!target_pid) {
@@ -395,9 +410,16 @@ static long nexus_area_transfer(struct nexus_area_transfer __user *arg)
 	mutex_lock(&area_lock);
 
 	source = find_area_by_id(tr.area);
-	if (!source) {
+	if (!source || !nexus_ns_object_visible(ns, source->ns_id)) {
 		mutex_unlock(&area_lock);
 		tr.ret = B_BAD_VALUE;
+		goto out_copy;
+	}
+
+	/* An area moves only inside its namespace; crossing is by fd. */
+	if (target_ns != source->ns_id) {
+		mutex_unlock(&area_lock);
+		tr.ret = B_NOT_ALLOWED;
 		goto out_copy;
 	}
 
@@ -440,6 +462,7 @@ static long nexus_area_transfer(struct nexus_area_transfer __user *arg)
 	target_area->kind = source->kind;
 	target_area->protection = source->protection;
 	target_area->team = tr.target;
+	target_area->ns_id = target_ns;
 
 	hash_del(&source->node);
 	kref_put(&source->ref_count, nexus_area_destroy);
@@ -465,14 +488,16 @@ static long nexus_area_set_protection(struct nexus_area_set_protection __user *a
 {
 	struct nexus_area_set_protection prot;
 	struct nexus_area *area;
+	uint32_t ns;
 
 	if (copy_from_user(&prot, arg, sizeof(prot)))
 		return -EFAULT;
 
+	ns = nexus_team_ns_of_tgid(current->tgid);
 	mutex_lock(&area_lock);
 
 	area = find_area_by_id(prot.area);
-	if (!area) {
+	if (!area || !nexus_ns_object_visible(ns, area->ns_id)) {
 		prot.ret = B_BAD_VALUE;
 	} else if (area->team != current->tgid) {
 		prot.ret = B_NOT_ALLOWED;

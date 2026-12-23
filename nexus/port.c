@@ -404,13 +404,11 @@ long nexus_ns_team_info2(struct nexus_team *caller, unsigned long arg)
  * one in a keyed namespace, a port outside the caller's namespace, or an
  * elevated session port the caller may not reach, is indistinguishable
  * from a dead id. */
-static bool nexus_port_visible(struct nexus_port *port,
-	struct nexus_team *team)
+static bool nexus_ns_visible(u32 team_ns, bool team_elevated, u32 obj_ns,
+	bool obj_elevated, u32 svc_depth)
 {
 	unsigned long flags;
 	int access;
-
-	u32 team_ns = READ_ONCE(team->ns_id);
 
 	if (!nexus_ns_enforce) {
 		if (team_ns == 0)
@@ -421,16 +419,45 @@ static bool nexus_port_visible(struct nexus_port *port,
 		if (!access)
 			return true;
 	}
-	/* Same-namespace ports need no table walk unless elevated. */
-	if (port->ns_id == team_ns && !port->elevated)
+	/* Same-namespace objects need no table walk unless elevated. */
+	if (obj_ns == team_ns && !obj_elevated)
 		return true;
 
 	spin_lock_irqsave(&nexus_pns_lock, flags);
-	access = pns_port_access(&nexus_pns_table, port->ns_id,
-		port->elevated, port->svc_depth, team_ns, team->elevated);
+	nexus_pns_init_locked();
+	access = pns_port_access(&nexus_pns_table, obj_ns, obj_elevated,
+		svc_depth, team_ns, team_elevated);
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 	return access == PNS_OK;
 }
+
+static bool nexus_port_visible(struct nexus_port *port,
+	struct nexus_team *team)
+{
+	return nexus_ns_visible(READ_ONCE(team->ns_id), team->elevated,
+		port->ns_id, port->elevated, port->svc_depth);
+}
+
+/* For the area module: namespace of the team owning tgid (0 when it has
+ * none), and the same gate applied to a plain object of obj_ns. */
+u32 nexus_team_ns_of_tgid(pid_t tgid)
+{
+	struct nexus_team *team = nexus_find_team(tgid);
+	u32 ns = 0;
+
+	if (team != NULL) {
+		ns = READ_ONCE(team->ns_id);
+		nexus_team_put(team);
+	}
+	return ns;
+}
+EXPORT_SYMBOL(nexus_team_ns_of_tgid);
+
+bool nexus_ns_object_visible(u32 team_ns, u32 obj_ns)
+{
+	return nexus_ns_visible(team_ns, false, obj_ns, false, 0);
+}
+EXPORT_SYMBOL(nexus_ns_object_visible);
 
 /* Resolve an id to a live port and take a reference. A port whose last
  * reference is being dropped is still in the table for a moment and must
