@@ -602,6 +602,7 @@ static struct nexus_thread* nexus_thread_init(struct nexus_team *team,
 				kfree(thread);
 				return NULL;
 			}
+			thread->name[B_OS_NAME_LENGTH - 1] = '\0';
 		}
 
 		kref_init(&thread->ref_count);
@@ -704,26 +705,26 @@ static struct nexus_thread* find_thread(struct nexus_team *team, const char *nam
 		} else {
 			return NULL;
 		}
-    } else if (name != NULL && thread->has_thread_exited) {
-        /* Re-arm is a new incarnation: a half-rearmed record keeps the old
+	} else if (name != NULL && thread->has_thread_exited) {
+		/* Re-arm is a new incarnation: a half-rearmed record keeps the old
          * exit hook and never detects the new task's exit. */
-        thread->has_thread_exited = false;
-        thread->has_return_code = false;
-        thread->thread_resumed = false;
-        thread->spawn_pending = false;
-        thread->return_code = B_ERROR;
-        thread->exit_status = 0;
-        thread->exit_hook_installed = false;
-        kfree(thread->buffer);
-        thread->buffer = NULL;
-        thread->buffer_ready = 0;
-        thread->buffer_size = 0;
-        thread->sender = -1;
-        thread->unblock_code = -1;
-        nexus_thread_rearm_channels(thread);
-        thread->generation = nexus_thread_next_generation();
-    }
-    return thread;
+		thread->has_thread_exited = false;
+		thread->has_return_code = false;
+		thread->thread_resumed = false;
+		thread->spawn_pending = false;
+		thread->return_code = B_ERROR;
+		thread->exit_status = 0;
+		thread->exit_hook_installed = false;
+		kfree(thread->buffer);
+		thread->buffer = NULL;
+		thread->buffer_ready = 0;
+		thread->buffer_size = 0;
+		thread->sender = -1;
+		thread->unblock_code = -1;
+		nexus_thread_rearm_channels(thread);
+		thread->generation = nexus_thread_next_generation();
+	}
+	return thread;
 }
 
 static struct nexus_thread* register_thread(struct nexus_team *team, pid_t pid) {
@@ -1393,6 +1394,7 @@ static long nexus_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 							spawn_data.name, B_OS_NAME_LENGTH) < 0) {
 					thread->name[0] = '\0';
 				}
+				thread->name[B_OS_NAME_LENGTH - 1] = '\0';
 				nexus_thread_arm_exit_or_finish(thread, current);
 
 				/* Spawned threads start suspended. */
@@ -1479,11 +1481,17 @@ static long nexus_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			ret = B_BAD_VALUE;
 			break;
 		}
-		if (strncpy_from_user(thread->name, user_data.name,
-				min(B_OS_NAME_LENGTH, user_data.size)) < 0)
-			ret = B_BAD_VALUE;
-		else
+		{
+			char name[B_OS_NAME_LENGTH] = { 0 };
+
+			if (strncpy_from_user(name, user_data.name,
+					min(B_OS_NAME_LENGTH - 1, user_data.size)) < 0) {
+				ret = B_BAD_VALUE;
+				break;
+			}
+			memcpy(thread->name, name, sizeof(name));
 			ret = B_OK;
+		}
 		break;
 	}
 

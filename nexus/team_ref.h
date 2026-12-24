@@ -8,7 +8,6 @@
 
 long	nexus_team_ref_ioctl(unsigned int cmd, unsigned long arg);
 void	nexus_team_ref_team_exit(pid_t team);
-int	nexus_team_ref_init(void);
 void	nexus_team_ref_exit(void);
 
 #endif

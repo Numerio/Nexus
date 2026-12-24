@@ -16,6 +16,9 @@
 #include "nexus_private.h"
 #include "team_ref.h"
 
+#define TEAM_REF_MAX_SLOTS	65536
+#define TEAM_REF_MAX_WATCHES	4096
+
 struct team_ref_slot {
 	struct list_head	node;
 	uint64_t		key;
@@ -183,7 +186,10 @@ team_ref_add_slot_locked(struct nexus_team_ref* entry, pid_t holder,
 {
 	struct team_ref_slot* slot;
 
-	slot = kzalloc(sizeof(*slot), GFP_KERNEL);
+	if (entry->count >= TEAM_REF_MAX_SLOTS)
+		return -EMFILE;
+
+	slot = kzalloc(sizeof(*slot), GFP_KERNEL_ACCOUNT);
 	if (slot == NULL)
 		return -ENOMEM;
 
@@ -345,8 +351,23 @@ nexus_team_ref_ioctl(unsigned int cmd, unsigned long arg)
 						removed = true;
 					}
 				} else {
-					watch = kzalloc(sizeof(*watch),
-						GFP_KERNEL);
+					int watchCount = 0;
+
+					watch = NULL;
+					list_for_each_entry(tmp, &entry->watches,
+							node) {
+						watchCount++;
+						if (tmp->watcher == current->tgid
+							&& tmp->port == k.port
+							&& tmp->token == k.token) {
+							tmp->events = k.events;
+							added = true;
+							break;
+						}
+					}
+					if (!added && watchCount < TEAM_REF_MAX_WATCHES)
+						watch = kzalloc(sizeof(*watch),
+							GFP_KERNEL_ACCOUNT);
 					if (watch != NULL) {
 						watch->watcher = current->tgid;
 						watch->port = k.port;
@@ -501,13 +522,6 @@ team_ref_deliver_work(struct work_struct* work)
 		list_del(&notice->node);
 		kfree(notice);
 	}
-}
-
-
-int
-nexus_team_ref_init(void)
-{
-	return 0;
 }
 
 

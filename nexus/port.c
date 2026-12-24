@@ -1685,16 +1685,16 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 	if (buf->buffer != NULL && buf->size > 0
 			&& copy_to_user(buffer, buf->buffer, buf->size)) {
 		ret = B_BAD_VALUE;
-		goto out;
+		goto out_drop;
 	}
 	if (buf->cap_count > 0 && copy_to_user(user_caps, caps_out,
 			buf->cap_count * sizeof(*caps_out))) {
 		ret = B_BAD_VALUE;
-		goto out;
+		goto out_drop;
 	}
 	if (code != NULL && copy_to_user(code, &buf->code, sizeof(*code))) {
 		ret = B_BAD_VALUE;
-		goto out;
+		goto out_drop;
 	}
 
 	*size_inout = buf->size;
@@ -1720,7 +1720,13 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 	kvfree(caps_out);
 	return B_OK;
 
-out:
+out_drop:
+	/* The message stays queued; a retry mints its own slots. */
+	for (i = 0; i < buf->cap_count; i++) {
+		if (caps_out[i].kind == NEXUS_PORT_CAP_VREF)
+			nexus_vref_drop_granted_slot(caps_out[i].vref_id,
+				caps_out[i].key);
+	}
 	kvfree(caps_out);
 out_unlock:
 	mutex_unlock(&port->lock);
@@ -2324,8 +2330,11 @@ int nexus_port_proc_init(void)
 		return -ENOMEM;
 
 	nexus_proc_root = proc_mkdir("nexus", NULL);
-	if (nexus_proc_root == NULL)
+	if (nexus_proc_root == NULL) {
+		kvfree(nexus_port_slot_gen);
+		nexus_port_slot_gen = NULL;
 		return -ENOMEM;
+	}
 
 	nexus_proc_ports = proc_create("ports", 0444, nexus_proc_root,
 		&nexus_ports_proc_ops);
