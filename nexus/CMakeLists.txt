@@ -5,15 +5,13 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 add_definitions(-D__KERNEL__ -DMODULE)
 
-#TODO print a resume of variables for debug purposes
-#TODO native builds should build nexus natively
 option(BUILD_LOCAL_NEXUS "Build Nexus in the host environment" OFF)
 
 # An epoch is required, not cosmetic: the published version is the bare
 # integer 1, and every 0.x sorts below it.
 #   dpkg --compare-versions 0.3.0+git0.1f68b84 gt 1    -> false
 #   dpkg --compare-versions 1:0.3.0+git0.1f68b84 gt 1  -> true
-# Bump only if some future scheme has to outrank this one.
+# Bump it only to outrank the current scheme.
 set(NEXUS_PKG_EPOCH "1")
 
 # The build number orders the versions; a sha does not, because dpkg

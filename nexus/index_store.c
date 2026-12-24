@@ -29,8 +29,6 @@
 #include "nexus_xattr.h"
 #include "volume.h"
 
-#define st_err(fmt, ...)  pr_err("nexus_idx: ERROR: " fmt, ##__VA_ARGS__)
-#define st_warn(fmt, ...) pr_warn("nexus_idx: WARN: "  fmt, ##__VA_ARGS__)
 #define st_info(fmt, ...) pr_info("nexus_idx: " fmt, ##__VA_ARGS__)
 
 #define IDX_DATA_SUFFIX  ".data"
@@ -38,7 +36,6 @@
 
 #define IDX_REBUILD_MAX_DEPTH 64
 #define ATTR_PREFIX_STR      NEXUS_ATTR_PREFIX
-#define ATTR_PREFIX_STR_LEN  NEXUS_ATTR_PREFIX_LEN
 
 /* Same values index.c uses for its marker paths. */
 #ifndef INDEXES_ROOT

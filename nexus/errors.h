@@ -11,8 +11,6 @@
 
 #define B_TIMED_OUT					-ETIMEDOUT
 
-#define B_BAD_SEM_ID				(B_OS_ERROR_BASE + 1)
-#define B_NO_MORE_SEMS				-ENOLCK
 #define B_BAD_THREAD_ID				(B_OS_ERROR_BASE + 3)
 #define B_BAD_PORT_ID				(B_OS_ERROR_BASE + 8)
 #define B_NO_MORE_PORTS				-ENFILE
@@ -33,6 +31,5 @@
 
 #define B_ERROR						(-1)
 #define B_OK						((int)0)
-#define B_NO_ERROR					((int)0)
 
 #endif

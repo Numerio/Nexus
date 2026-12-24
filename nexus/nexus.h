@@ -163,7 +163,6 @@ void nexus_unregister_team_exit(nexus_team_notify_fn fn);
 #define NEXUS_AREA_GET_INFO			_IOWR(NEXUS_AREA_MAGIC, 5, struct nexus_area_get_info)
 #define NEXUS_AREA_SET_PROTECTION	_IOWR(NEXUS_AREA_MAGIC, 7, struct nexus_area_set_protection)
 #define NEXUS_AREA_TRANSFER			_IOWR(NEXUS_AREA_MAGIC, 8, struct nexus_area_transfer)
-#define NEXUS_AREA_GET_NEXT			_IOWR(NEXUS_AREA_MAGIC, 9, struct nexus_area_get_next)
 
 /* Thread */
 
@@ -498,18 +497,6 @@ struct nexus_area_transfer {
 	int32_t     ret;
 };
 
-struct nexus_area_get_next {
-	int32_t     team;
-	int32_t     cookie;
-	/* out */
-	area_id     area;
-	char        name[B_OS_NAME_LENGTH];
-	uint64_t    size;
-	uint32_t    lock;
-	uint32_t    protection;
-	int32_t     next_cookie;
-	int32_t     ret;
-};
 
 
 /* Volume flags query */

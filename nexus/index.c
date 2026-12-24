@@ -37,15 +37,12 @@
 #include "nexus.h"
 #include "volume.h"
 
-#define idx_err(fmt, ...)  pr_err("nexus_idx: ERROR: " fmt, ##__VA_ARGS__)
-#define idx_warn(fmt, ...) pr_warn("nexus_idx: WARN: "  fmt, ##__VA_ARGS__)
 
 /* xattr key names for index metadata (stored on the marker file) */
 #define IDX_XATTR_TYPE  NEXUS_ATTR_PREFIX "index_type"
 #define IDX_XATTR_FLAGS NEXUS_ATTR_PREFIX "index_flags"
 
 #define INDEXES_ROOT      "/system/indexes"
-#define INDEXES_ROOT_LEN  16
 
 #define UUID_STR_LEN 37
 #define IDX_PATH_MAX 384

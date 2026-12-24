@@ -25,7 +25,6 @@
 #include "nexus.h"
 #include "nexus_vfs_compat.h"
 
-#define jnl_err(fmt, ...)  pr_err("nexus_jnl: ERROR: " fmt, ##__VA_ARGS__)
 #define jnl_warn(fmt, ...) pr_warn("nexus_jnl: WARN: "  fmt, ##__VA_ARGS__)
 #define jnl_info(fmt, ...) pr_info("nexus_jnl: " fmt, ##__VA_ARGS__)
 

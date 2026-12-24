@@ -49,16 +49,6 @@ typedef __u64 __le64;
 #define IDX_REC_BUCKET_BYTES 2
 #define IDX_VALUE_MAX       1024
 
-static inline unsigned int idx_rec_size(__u32 value_len, __u32 flags)
-{
-	unsigned int payload = value_len;
-
-	if (flags & IDX_REC_F_BUCKETS)
-		payload += IDX_REC_BUCKET_BYTES;
-
-	return IDX_REC_HDR + ((payload + 7u) & ~7u);
-}
-
 /* Bucket columns: size_bucket is log2 of the size in bytes (0 = empty),
  * mtime_bucket log2 of the age in seconds at index time. Both are 0..63
  * scan-path filters, not sorted indexes. */
@@ -196,11 +186,6 @@ static inline int idx_jnl_ent_check(const struct idx_jnl_ent *ent,
 {
 	return le32_to_cpu(ent->crc) ==
 	       idx_jnl_ent_crc(ent, payload, payload_len);
-}
-
-static inline int idx_jnl_cap_valid(__u64 cap)
-{
-	return cap >= IDX_JNL_CAP_MIN && cap <= IDX_JNL_CAP_MAX;
 }
 
 #endif /* _NEXUS_INDEX_JOURNAL_FMT_H */

@@ -144,7 +144,6 @@ static const char *fsn_mask_str(uint32_t mask)
 #define MOVE_TIMEOUT_MS 50
 
 #define MARK_HASH_BITS 12
-#define MOVE_HASH_BITS 8
 
 
 typedef int32_t port_id;
@@ -3868,7 +3867,7 @@ uint64_t nexus_node_monitor_dev(void)
 
 /* xattr change notification. Called synchronously from attribute.c after a
  * successful user.beos.* write, remove or rename. Foreign setxattr is not
- * observed, that path is reserved for a future LSM hook. The fsnotify
+ * observed. The fsnotify
  * FS_ATTRIB path emits only B_STAT_CHANGED, so each attr op produces
  * exactly one B_ATTR_CHANGED. */
 

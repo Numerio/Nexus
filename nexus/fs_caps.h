@@ -149,12 +149,6 @@ static inline bool fs_caps_kernel_supports_nodemon(const char* n)
 	return e && (e->flags & FS_CAP_NODEMON);
 }
 
-static inline bool fs_caps_kernel_is_readonly(const char* n)
-{
-	const struct fs_cap_entry* e = fs_caps_kernel_by_name(n);
-	return e && (e->flags & FS_CAP_READONLY);
-}
-
 static inline uint32_t fs_caps_kernel_caps_for(const char* n)
 {
 	const struct fs_cap_entry* e = fs_caps_kernel_by_name(n);

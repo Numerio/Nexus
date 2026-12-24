@@ -69,7 +69,6 @@
 #define q_dbg(fmt, ...) do {} while (0)
 #endif
 
-#define q_err(fmt, ...)  pr_err("nexus_query: ERROR: " fmt, ##__VA_ARGS__)
 #define q_info(fmt, ...) pr_info("nexus_query: " fmt, ##__VA_ARGS__)
 
 /* fs_query.h flags, kept local to avoid userspace headers. */
@@ -2447,8 +2446,6 @@ out_free:
 	if (ctx) {
 		q_live_unregister(ctx->live);
 		ctx->live = NULL;
-	}
-	if (ctx) {
 		q_clear_results(ctx);
 		kfree(ctx->results);
 		q_dir_vrefs_release(ctx);

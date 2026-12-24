@@ -35,7 +35,6 @@
 #define attr_dbg(fmt, ...) do {} while (0)
 #endif
 
-#define attr_err(fmt, ...)  pr_err("nexus_attr: ERROR: " fmt, ##__VA_ARGS__)
 #define attr_warn(fmt, ...) pr_warn("nexus_attr: WARN: "  fmt, ##__VA_ARGS__)
 
 #define ATTR_LOCK_HASH_BITS 6
