@@ -18,10 +18,13 @@ set(NEXUS_PKG_EPOCH "1")
 # compares digit runs numerically and letter runs as text. It is handed in
 # by whatever ran the build, the same VOS_PKG_REV the rest of the tree
 # uses, so a package and the system it installs name the same build.
+# A build without one is local: "local" sorts above "git", so it always
+# upgrades a CI build, the same as the vos package.
 if(DEFINED ENV{VOS_PKG_REV} AND NOT "$ENV{VOS_PKG_REV}" STREQUAL "")
-	set(NEXUS_PKG_REV "$ENV{VOS_PKG_REV}")
+	set(NEXUS_PKG_BUILD "git$ENV{VOS_PKG_REV}")
 else()
-	set(NEXUS_PKG_REV "0")
+	string(TIMESTAMP _nexus_stamp "%Y%m%d%H%M%S" UTC)
+	set(NEXUS_PKG_BUILD "local${_nexus_stamp}")
 endif()
 
 execute_process(
@@ -61,7 +64,7 @@ endif()
 # Native package, so no -revision: a non-native version would need an
 # .orig.tar.gz that dpkg-buildpackage -uc -us does not have here.
 set(NEXUS_DEB_VERSION
-	"${NEXUS_PKG_EPOCH}:${PROJECT_VERSION}+git${NEXUS_PKG_REV}.${NEXUS_GIT_SHA}")
+	"${NEXUS_PKG_EPOCH}:${PROJECT_VERSION}+${NEXUS_PKG_BUILD}.${NEXUS_GIT_SHA}")
 message(STATUS "nexus-dkms version: ${NEXUS_DEB_VERSION}")
 
 # dpkg-buildpackage reads debian/changelog from the source tree. Generate
@@ -74,7 +77,7 @@ configure_file(
 	@ONLY)
 
 # dpkg leaves the epoch out of filenames.
-set(NEXUS_DEB_FILEVER "${PROJECT_VERSION}+git${NEXUS_PKG_REV}.${NEXUS_GIT_SHA}")
+set(NEXUS_DEB_FILEVER "${PROJECT_VERSION}+${NEXUS_PKG_BUILD}.${NEXUS_GIT_SHA}")
 set(NEXUS_CLEAN_FILES
 	${CMAKE_BINARY_DIR}/nexus-dkms_${NEXUS_DEB_FILEVER}_all.deb
 	${CMAKE_BINARY_DIR}/nexus-dkms_${NEXUS_DEB_FILEVER}.dsc
