@@ -19,12 +19,13 @@ set(NEXUS_PKG_EPOCH "1")
 # by whatever ran the build, the same VOS_PKG_REV the rest of the tree
 # uses, so a package and the system it installs name the same build.
 # A build without one is local: "local" sorts above "git", so it always
-# upgrades a CI build, the same as the vos package.
+# upgrades a CI build, the same as the vos package. The local stamp is taken
+# when the package is built, not at configure time, so a rebuild after a
+# source change never reuses a version.
 if(DEFINED ENV{VOS_PKG_REV} AND NOT "$ENV{VOS_PKG_REV}" STREQUAL "")
 	set(NEXUS_PKG_BUILD "git$ENV{VOS_PKG_REV}")
 else()
-	string(TIMESTAMP _nexus_stamp "%Y%m%d%H%M%S" UTC)
-	set(NEXUS_PKG_BUILD "local${_nexus_stamp}")
+	set(NEXUS_PKG_BUILD "")
 endif()
 
 execute_process(
@@ -63,21 +64,16 @@ endif()
 
 # Native package, so no -revision: a non-native version would need an
 # .orig.tar.gz that dpkg-buildpackage -uc -us does not have here.
-set(NEXUS_DEB_VERSION
-	"${NEXUS_PKG_EPOCH}:${PROJECT_VERSION}+${NEXUS_PKG_BUILD}.${NEXUS_GIT_SHA}")
-message(STATUS "nexus-dkms version: ${NEXUS_DEB_VERSION}")
-
-# dpkg-buildpackage reads debian/changelog from the source tree. Generate
-# it into the build dir and copy it in at build time: `ninja clean` removes
-# the in-tree copy and does not reconfigure.
-set(NEXUS_CHANGELOG "${CMAKE_CURRENT_BINARY_DIR}/changelog")
-configure_file(
-	"${CMAKE_CURRENT_SOURCE_DIR}/../debian/changelog.in"
-	"${NEXUS_CHANGELOG}"
-	@ONLY)
-
-# dpkg leaves the epoch out of filenames.
-set(NEXUS_DEB_FILEVER "${PROJECT_VERSION}+${NEXUS_PKG_BUILD}.${NEXUS_GIT_SHA}")
+# dpkg-buildpackage reads debian/changelog from the source tree, so it is
+# written at build time by changelog.cmake, which also records a local
+# build's version in nexus-local-version for the vos package to depend on.
+if(NEXUS_PKG_BUILD)
+	set(NEXUS_DEB_FILEVER "${PROJECT_VERSION}+${NEXUS_PKG_BUILD}.${NEXUS_GIT_SHA}")
+	message(STATUS "nexus-dkms version: ${NEXUS_PKG_EPOCH}:${NEXUS_DEB_FILEVER}")
+else()
+	set(NEXUS_DEB_FILEVER "${PROJECT_VERSION}+local*.${NEXUS_GIT_SHA}")
+	message(STATUS "nexus-dkms version: ${NEXUS_PKG_EPOCH}:${PROJECT_VERSION}+local<build time>.${NEXUS_GIT_SHA}")
+endif()
 set(NEXUS_CLEAN_FILES
 	${CMAKE_BINARY_DIR}/nexus-dkms_${NEXUS_DEB_FILEVER}_all.deb
 	${CMAKE_BINARY_DIR}/nexus-dkms_${NEXUS_DEB_FILEVER}.dsc
@@ -111,7 +107,14 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E echo "Building nexus-dkms package..."
 	# Older builds left behind get installed too: the image runs dpkg -i *.deb.
 	COMMAND bash "-c" "rm -f ../nexus-dkms_* ${CMAKE_BINARY_DIR}/nexus-dkms_*"
-	COMMAND ${CMAKE_COMMAND} -E copy "${NEXUS_CHANGELOG}" debian/changelog
+	COMMAND ${CMAKE_COMMAND}
+		-DEPOCH=${NEXUS_PKG_EPOCH} -DVERSION=${PROJECT_VERSION}
+		-DBUILD=${NEXUS_PKG_BUILD} -DSHA=${NEXUS_GIT_SHA}
+		"-DDATE=${NEXUS_DEB_DATE}"
+		"-DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/../debian/changelog.in"
+		"-DCHANGELOG=${CMAKE_CURRENT_SOURCE_DIR}/../debian/changelog"
+		"-DLOCAL_VERSION=${CMAKE_BINARY_DIR}/nexus-local-version"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/changelog.cmake"
 	COMMAND bash "-c" "dpkg-buildpackage -uc -us"
 	COMMAND bash "-c" "mv ../nexus-dkms_${NEXUS_DEB_FILEVER}* ${CMAKE_BINARY_DIR}"
 	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../"
