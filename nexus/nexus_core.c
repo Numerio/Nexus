@@ -1521,11 +1521,15 @@ static long nexus_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			     user_data.timeout > 0 &&
 			     user_data.timeout != B_INFINITE_TIMEOUT)) {
 				has_deadline = true;
-				if (user_data.flags & B_ABSOLUTE_TIMEOUT)
-					deadline_ns = (u64)user_data.timeout * 1000ULL;
+				u64 us = (u64)user_data.timeout;
+
+				if (us > U64_MAX / 1000ULL)
+					has_deadline = false;
+				else if (user_data.flags & B_ABSOLUTE_TIMEOUT)
+					deadline_ns = us * 1000ULL;
 				else
 					deadline_ns = ktime_get_boottime_ns() +
-						(u64)user_data.timeout * 1000ULL;
+						us * 1000ULL;
 			}
 
 			/* Finished record with no pending slot: reject
@@ -1757,24 +1761,30 @@ struct file_operations nexus_interface_fops = {
 	.release = nexus_release
 };
 
-static void nexus_cleanup_dev(int device_created)
+static void nexus_cleanup_dev(int device_created, int cdev_added)
 {
-	if (device_created) {
+	if (device_created)
 		device_destroy(nexus_class, major);
+	if (cdev_added)
 		cdev_del(&nexus_cdev);
-	}
 	if (nexus_class)
 		class_destroy(nexus_class);
-	if (major != -1)
+	if (major != 0)
 		unregister_chrdev_region(major, 1);
 }
 
 static int nexus_init(void)
 {
 	int device_created = 0;
+	int cdev_added = 0;
+	struct device *device;
+	int ret;
 
-	if (alloc_chrdev_region(&major, 0, 1, DEV_NAME "_proc") < 0)
-		goto error;
+	ret = alloc_chrdev_region(&major, 0, 1, DEV_NAME "_proc");
+	if (ret < 0) {
+		major = 0;
+		return ret;
+	}
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
 	nexus_class = class_create(THIS_MODULE, DEV_NAME "_sys");
@@ -1782,18 +1792,26 @@ static int nexus_init(void)
 	nexus_class = class_create(DEV_NAME "_sys");
 #endif
 
-	if (nexus_class == NULL)
+	if (IS_ERR(nexus_class)) {
+		ret = PTR_ERR(nexus_class);
+		nexus_class = NULL;
 		goto error;
+	}
 
-	if (device_create(nexus_class, NULL, major, NULL, DEV_NAME) == NULL)
+	device = device_create(nexus_class, NULL, major, NULL, DEV_NAME);
+	if (IS_ERR(device)) {
+		ret = PTR_ERR(device);
 		goto error;
-
+	}
 	device_created = 1;
-	cdev_init(&nexus_cdev, &nexus_interface_fops);
-	if (cdev_add(&nexus_cdev, major, 1) == -1)
-		goto error;
 
-	int ret = nexus_port_proc_init();
+	cdev_init(&nexus_cdev, &nexus_interface_fops);
+	ret = cdev_add(&nexus_cdev, major, 1);
+	if (ret < 0)
+		goto error;
+	cdev_added = 1;
+
+	ret = nexus_port_proc_init();
 	if (ret < 0) {
 		pr_err("nexus: failed to init /proc/nexus: %d\n", ret);
 		goto error;
@@ -1821,8 +1839,8 @@ static int nexus_init(void)
 	return 0;
 
 error:
-	nexus_cleanup_dev(device_created);
-	return ret < 0 ? ret : -ENOMEM;
+	nexus_cleanup_dev(device_created, cdev_added);
+	return ret;
 }
 
 static void nexus_exit(void)
@@ -1845,7 +1863,7 @@ static void nexus_exit(void)
 	nexus_team_ref_exit();
 	nexus_vref_exit();
 	nexus_port_proc_exit();
-	nexus_cleanup_dev(1);
+	nexus_cleanup_dev(1, 1);
 	printk(KERN_INFO "nexus: unloaded\n");
 }
 

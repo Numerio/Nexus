@@ -767,6 +767,10 @@ long nexus_attr_ioctl_rename(unsigned long arg)
 	if (ret)
 		goto out_fput;
 
+	/* Renaming an attribute onto itself changes nothing. */
+	if (from_inode == to_inode && strcmp(from_xattr, to_xattr) == 0)
+		goto out_fput;
+
 	/* Canonical lock order: inode ptr asc, then xattr name. */
 	bool first_is_from;
 	if (from_inode != to_inode)

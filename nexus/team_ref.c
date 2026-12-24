@@ -317,6 +317,7 @@ nexus_team_ref_ioctl(unsigned int cmd, unsigned long arg)
 			struct nexus_team_ref* entry;
 			struct team_ref_watch* watch,* tmp;
 			bool removed = false;
+			bool added = false;
 
 			if (copy_from_user(&k, (void*)arg, sizeof(k)))
 				return -EFAULT;
@@ -353,6 +354,7 @@ nexus_team_ref_ioctl(unsigned int cmd, unsigned long arg)
 						watch->events = k.events;
 						list_add(&watch->node,
 							&entry->watches);
+						added = true;
 					}
 				}
 				mutex_unlock(&entry->lock);
@@ -363,7 +365,7 @@ nexus_team_ref_ioctl(unsigned int cmd, unsigned long arg)
 				k.ret = removed || entry == NULL
 					? B_OK : -EINVAL;
 			else
-				k.ret = entry != NULL ? B_OK : -ENOMEM;
+				k.ret = added ? B_OK : -ENOMEM;
 			if (copy_to_user((void*)arg, &k, sizeof(k)))
 				return -EFAULT;
 			ret = k.ret;
