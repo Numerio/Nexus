@@ -69,6 +69,21 @@ static DEFINE_MUTEX(idx_migrate_lock);
 static bool idx_store_ctx_ok(void);
 
 static int idx_vol_check(struct inode *inode);
+static void idx_vol_path_hint(struct file *f);
+
+/* The root of f's mount as a path, only when the mount shows the whole
+ * superblock (a bind mount of a subdirectory does not). No reference is
+ * taken. NULL otherwise. */
+static const struct path *idx_full_vol_path(struct file *f, struct path *out)
+{
+	struct vfsmount *mnt = f->f_path.mnt;
+
+	if (mnt->mnt_root != mnt->mnt_sb->s_root)
+		return NULL;
+	out->mnt = mnt;
+	out->dentry = mnt->mnt_root;
+	return out;
+}
 
 static int resolve_target(int target_fd, struct file **filep,
 			  struct inode **inodep, char uuid[UUID_STR_LEN])
@@ -97,6 +112,7 @@ static int resolve_target(int target_fd, struct file **filep,
 		fput(f);
 		return ret;
 	}
+	idx_vol_path_hint(f);
 
 	*filep  = f;
 	*inodep = inode;
@@ -705,8 +721,9 @@ static int idx_read_entry_type(const char *entry_path, u32 *type_out)
 
 /* Take a hold on the data entry, creating it for the first holder. Caller
  * runs with the store creds. A different type is refused. */
-static int __idx_data_attach(struct inode *inode, const char *uuid,
-			     const char *name, __u32 type, __u32 flags)
+static int __idx_data_attach(struct inode *inode, const struct path *root,
+			     const char *uuid, const char *name, __u32 type,
+			     __u32 flags)
 {
 	char dir[IDX_PATH_MAX];
 	char entry[IDX_PATH_MAX];
@@ -745,8 +762,10 @@ static int __idx_data_attach(struct inode *inode, const char *uuid,
 	ret = idx_make_marker(dir, name, type, flags, 0600);
 	if (ret)
 		goto out;
-	if (inode)
-		(void)idx_store_rebuild_queue(inode, name, data);
+	if (root)
+		(void)idx_store_rebuild_queue(root, name, data);
+	else if (inode)
+		nexus_index_mark_dirty(inode);
 out:
 	return ret;
 }
@@ -757,7 +776,7 @@ static int idx_data_attach(struct inode *inode, const char *uuid,
 	int ret;
 
 	mutex_lock(&idx_data_lock);
-	ret = __idx_data_attach(inode, uuid, name, type, flags);
+	ret = __idx_data_attach(inode, NULL, uuid, name, type, flags);
 	mutex_unlock(&idx_data_lock);
 	return ret;
 }
@@ -1053,6 +1072,7 @@ long nexus_index_ioctl_create(unsigned long arg)
 	const struct cred *old;
 	struct cred *c;
 	unsigned int count = 0;
+	struct path vp;
 	bool admin;
 	__u32 uid;
 	int ret;
@@ -1102,7 +1122,8 @@ long nexus_index_ioctl_create(unsigned long arg)
 	}
 
 	mutex_lock(&idx_data_lock);
-	ret = __idx_data_attach(inode, uuid, req.name, req.type, req.flags);
+	ret = __idx_data_attach(inode, idx_full_vol_path(target_file, &vp),
+				uuid, req.name, req.type, req.flags);
 	if (!ret) {
 		ret = idx_make_marker(dir, req.name, req.type, req.flags, 0600);
 		if (ret)
@@ -1817,8 +1838,7 @@ static void idx_ensure_replayed_locked(struct idx_content_lock *lk,
 		pr_warn("nexus_idx: WARN: %s: journal replay failed (%d), scheduling rebuild\n",
 			lk->path, ret);
 		(void)idx_store_dirty_set(lk->path);
-		(void)idx_store_rebuild_queue(any_inode, index_name,
-					      lk->path);
+		nexus_index_mark_dirty(any_inode);
 	}
 }
 
@@ -1830,6 +1850,7 @@ struct idx_vol {
 	struct super_block	*sb;
 	char			uuid[UUID_STR_LEN];
 	bool			conflict;
+	bool			pending;	/* rebuild waits for a path */
 };
 
 static LIST_HEAD(idx_vols);
@@ -1886,6 +1907,8 @@ static int idx_vol_check(struct inode *inode)
 	return ret;
 }
 
+static bool idx_vol_state_dirty(struct super_block *sb);
+
 static int idx_vol_register(struct inode *inode)
 {
 	struct super_block *sb;
@@ -1913,6 +1936,7 @@ static int idx_vol_register(struct inode *inode)
 		return (ret == -ENODATA) ? -EOPNOTSUPP : ret;
 	}
 	v->sb = sb;
+	v->pending = idx_vol_state_dirty(sb);
 
 	mutex_lock(&idx_vols_create);
 	spin_lock(&idx_vols_lock);
@@ -1938,6 +1962,41 @@ static int idx_vol_register(struct inode *inode)
 		pr_warn_ratelimited("nexus_idx: volumes share uuid %s, indexes disabled on both\n",
 				    v->uuid);
 	return ret;
+}
+
+/* A kick without a path could not walk: remember it for the next index
+ * operation that has the volume's path. */
+static void idx_vol_set_pending(struct super_block *sb)
+{
+	struct idx_vol *v;
+
+	spin_lock(&idx_vols_lock);
+	v = idx_vol_lookup(sb);
+	if (v)
+		v->pending = true;
+	spin_unlock(&idx_vols_lock);
+}
+
+static void idx_rebuild_volume(struct inode *vol, const struct path *root);
+
+static void idx_vol_path_hint(struct file *f)
+{
+	struct super_block *sb = f->f_path.mnt->mnt_sb;
+	struct path vp;
+	struct idx_vol *v;
+	bool take = false;
+
+	if (!idx_full_vol_path(f, &vp))
+		return;
+	spin_lock(&idx_vols_lock);
+	v = idx_vol_lookup(sb);
+	if (v && v->pending && !v->conflict) {
+		v->pending = false;
+		take = true;
+	}
+	spin_unlock(&idx_vols_lock);
+	if (take && sb->s_root->d_inode)
+		idx_rebuild_volume(sb->s_root->d_inode, &vp);
 }
 
 /* The superblock is going away and its watch with it (mark teardown). */
@@ -2561,6 +2620,7 @@ void nexus_index_rebuild_end(struct inode *vol, bool ok)
 struct idx_rebuild_all {
 	struct dir_context	ctx;
 	struct inode		*vol;
+	const struct path	*root;
 	const char		*uuid;
 	unsigned int		queued;
 };
@@ -2585,18 +2645,39 @@ static bool idx_rebuild_all_actor(struct dir_context *ctx, const char *dname,
 	if (idx_build_data_path(ra->uuid, name, data, sizeof(data)))
 		return true;
 	(void)idx_store_dirty_set(data);
-	if (idx_store_rebuild_queue(ra->vol, name, data) == 0)
+	if (idx_store_rebuild_queue(ra->root, name, data) == 0)
 		ra->queued++;
 	return true;
 }
 
-static void idx_rebuild_volume(struct inode *vol)
+static bool idx_vol_state_dirty(struct super_block *sb)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+	bool dirty = false;
+
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	vs = idx_vol_find(sb);
+	if (vs)
+		dirty = vs->dirty_gen != vs->clean_gen;
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	return dirty;
+}
+
+/* root is the volume's own path, or NULL when the caller has none: the
+ * rebuild then waits in the registry for an operation that does. */
+static void idx_rebuild_volume(struct inode *vol, const struct path *root)
 {
 	struct idx_rebuild_all *ra;
 	char *uuid, *dir;
 	struct file *f;
 	const struct cred *old;
 	struct cred *c;
+
+	if (!root) {
+		idx_vol_set_pending(vol->i_sb);
+		return;
+	}
 
 	ra = kzalloc(sizeof(*ra), GFP_KERNEL);
 	uuid = kmalloc(UUID_STR_LEN, GFP_KERNEL);
@@ -2626,6 +2707,7 @@ static void idx_rebuild_volume(struct inode *vol)
 		goto out;
 	ra->ctx.actor = idx_rebuild_all_actor;
 	ra->vol = vol;
+	ra->root = root;
 	ra->uuid = uuid;
 	f = idx_open_dir(dir);
 	if (!IS_ERR_OR_NULL(f)) {
@@ -2656,7 +2738,7 @@ static void idx_dirty_work_fn(struct work_struct *work)
 		spin_unlock_irqrestore(&idx_kicks_lock, flags);
 		if (!k)
 			break;
-		idx_rebuild_volume(k->vol);
+		idx_rebuild_volume(k->vol, NULL);
 		iput(k->vol);
 		kfree(k);
 	}

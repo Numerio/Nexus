@@ -11,6 +11,8 @@
 #include <linux/types.h>
 
 struct inode;
+struct path;
+struct super_block;
 
 /* "<name>.dirty" sibling: set when replay or a walk fails, cleared by a
  * rebuild. */
@@ -20,8 +22,9 @@ int  idx_store_dirty_exists(const char *data_path);
 
 void idx_store_rebuild_cancel(struct super_block *sb);
 
-/* Queue a background rebuild walk for one index. Does not block. */
-int  idx_store_rebuild_queue(struct inode *any_inode,
+/* Queue a background rebuild walk for one index, from the root of the
+ * indexed volume (a path showing the whole superblock). Does not block. */
+int  idx_store_rebuild_queue(const struct path *root,
 			     const char *index_name,
 			     const char *data_path);
 

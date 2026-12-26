@@ -221,6 +221,7 @@ struct idx_rebuild_work {
 	struct list_head	 node;
 	bool			 stop;
 	struct inode		*vol_root;	/* s_root, igrab'd */
+	struct path		 root;		/* volume root, path_get'd */
 	void			*lk;		/* index.c lock ref */
 	char			 index_name[256];
 	char			 data_path[IDX_PATH_MAX];
@@ -359,6 +360,7 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 static void idx_rebuild_finish(struct idx_rebuild_work *rw, bool ok)
 {
 	nexus_index_rebuild_end(rw->vol_root, ok);
+	path_put(&rw->root);
 	iput(rw->vol_root);
 	nexus_index_lock_put(rw->lk);
 	kfree(rw);
@@ -370,12 +372,8 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 		container_of(work, struct idx_rebuild_work, work);
 	struct idx_rebuild_iter *itp = NULL;
 	struct idx_rebuild_dir *d, *tmp;
-	struct path vol_path;
-	struct path walk_root;
 	struct file *rootf = NULL;
 	const char *data_path = rw->data_path;
-	char dir[IDX_PATH_MAX];
-	const char *slash;
 	int ret;
 
 	if (READ_ONCE(rw->stop)) {
@@ -383,30 +381,8 @@ static void idx_rebuild_work_fn(struct work_struct *work)
 		goto out;
 	}
 
-	/* Any path on the volume gives the vfsmount. */
-	slash = strrchr(data_path, '/');
-	if (!slash || slash == data_path) {
-		ret = -EINVAL;
-		goto out;
-	}
-	if ((size_t)(slash - data_path) >= sizeof(dir)) {
-		ret = -ENAMETOOLONG;
-		goto out;
-	}
-	memcpy(dir, data_path, slash - data_path);
-	dir[slash - data_path] = '\0';
-	ret = kern_path(dir, LOOKUP_DIRECTORY, &vol_path);
-	if (ret)
-		goto out;
-
-	walk_root.dentry = rw->vol_root->i_sb->s_root;
-	walk_root.mnt = vol_path.mnt;
-	path_get(&walk_root);
-	path_put(&vol_path);
-
-	rootf = dentry_open(&walk_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+	rootf = dentry_open(&rw->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC,
 			    current_cred());
-	path_put(&walk_root);
 	if (IS_ERR(rootf)) {
 		ret = PTR_ERR(rootf);
 		rootf = NULL;
@@ -543,14 +519,14 @@ void idx_store_rebuild_cancel(struct super_block *sb)
 	wait_event(idx_rebuild_wq, !idx_rebuild_on_sb(sb));
 }
 
-int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
+int idx_store_rebuild_queue(const struct path *root, const char *index_name,
 			    const char *data_path)
 {
 	void *lk;
 	struct idx_rebuild_work *rw;
 	int ret;
 
-	if (!any_inode || !index_name || !index_name[0])
+	if (!root || !index_name || !index_name[0])
 		return -EINVAL;
 
 	lk = nexus_index_lock_get(data_path);
@@ -567,12 +543,14 @@ int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
 		nexus_index_lock_put(lk);
 		return -ENOMEM;
 	}
-	rw->vol_root = igrab(any_inode->i_sb->s_root->d_inode);
+	rw->vol_root = igrab(root->dentry->d_sb->s_root->d_inode);
 	if (!rw->vol_root) {
 		kfree(rw);
 		nexus_index_lock_put(lk);
 		return -ENOENT;
 	}
+	rw->root = *root;
+	path_get(&rw->root);
 	strscpy(rw->index_name, index_name, sizeof(rw->index_name));
 	strscpy(rw->data_path, data_path, sizeof(rw->data_path));
 	rw->lk = lk; /* ref transferred */
@@ -590,6 +568,7 @@ int idx_store_rebuild_queue(struct inode *any_inode, const char *index_name,
 		nexus_index_rebuild_end(rw->vol_root, true);
 		/* Already queued: drop the transferred refs. */
 		nexus_index_lock_rebuild_queued_set(lk, false);
+		path_put(&rw->root);
 		iput(rw->vol_root);
 		nexus_index_lock_put(lk);
 		kfree(rw);
