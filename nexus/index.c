@@ -2383,6 +2383,7 @@ static bool idx_rebuild_all_actor(struct dir_context *ctx, const char *dname,
 		return true;
 	if (idx_build_data_path(ra->uuid, name, data, sizeof(data)))
 		return true;
+	(void)idx_store_dirty_set(data);
 	if (idx_store_rebuild_queue(ra->vol, name, data) == 0)
 		ra->queued++;
 	return true;
@@ -2498,6 +2499,13 @@ static int __nexus_index_enum_body(struct inode *volume_root, const char *index_
 				  sizeof(s->data_path));
 	if (ret)
 		return ret;
+
+	/* Dirty from an earlier boot: walk, and rebuild once. */
+	if (idx_store_dirty_exists(s->data_path)) {
+		if (!nexus_index_is_dirty(volume_root))
+			nexus_index_mark_dirty(volume_root);
+		return -EAGAIN;
+	}
 
 	lk = idx_content_lock_get(s->data_path);
 	if (!lk)
