@@ -1688,12 +1688,25 @@ static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
 		name = file_name->name;
 
 	/* The store's own sidecar churn is not a foreign change. */
-	if (mask & (FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO)) {
-		if (!nm_is_store_sidecar(name))
-			nexus_index_mark_dirty(inode);
-	} else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]
-		 && !*this_cpu_ptr(&nexus_nm_ioctl_notify_depth))
-		nexus_index_mark_dirty(inode);
+	if (mask & (FS_DELETE | FS_MOVED_TO)) {
+		if (!nm_is_store_sidecar(name)) {
+			if (mask & FS_MOVED_TO)
+				nexus_index_event(inode, NEXUS_IDX_EV_MOVE,
+						  dir ? dir->i_ino : 0, NULL);
+			else if (!inode->i_nlink)
+				nexus_index_event(inode,
+						  NEXUS_IDX_EV_DELETE, 0, NULL);
+		}
+	} else if (mask & FS_MOVED_FROM) {
+		/* The matching MOVED_TO carries the new parent. */
+	} else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]) {
+		if (!*this_cpu_ptr(&nexus_nm_ioctl_notify_depth))
+			nexus_index_event(inode, NEXUS_IDX_EV_XATTR, 0,
+					  xattr_name);
+	} else if ((mask & FS_ATTRIB) && !inode->i_nlink) {
+		/* The target of a rename over it. */
+		nexus_index_event(inode, NEXUS_IDX_EV_DELETE, 0, NULL);
+	}
 
 	if (!nexus_query_have_live())
 		return 0;

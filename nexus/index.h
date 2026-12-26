@@ -44,6 +44,16 @@ int nexus_index_enum(struct inode *volume_root, const char *index_name,
 void nexus_index_mark_dirty(struct inode *inode);
 bool nexus_index_is_dirty(struct inode *inode);
 
+/* A foreign change seen by the volume watch (atomic context). The record
+ * is fixed per inode by a worker; a full queue marks the volume dirty. */
+enum {
+	NEXUS_IDX_EV_DELETE,	/* the node is gone */
+	NEXUS_IDX_EV_MOVE,	/* moved or renamed; parent_ino is the new one */
+	NEXUS_IDX_EV_XATTR,	/* xattr_name written or removed */
+};
+void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
+		       const char *xattr_name);
+
 /* Non-journaled applies for the rebuild walk. */
 int nexus_index_tree_apply_put(struct inode *inode, const char *index_name,
 			       u64 node_ino, u64 parent_ino,

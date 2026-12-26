@@ -1908,6 +1908,8 @@ static int idx_vol_check(struct inode *inode)
 }
 
 static bool idx_vol_state_dirty(struct super_block *sb);
+static void idx_vq_add(struct super_block *sb);
+static void idx_vq_remove(struct super_block *sb);
 
 static int idx_vol_register(struct inode *inode)
 {
@@ -1947,7 +1949,9 @@ static int idx_vol_register(struct inode *inode)
 		return idx_vol_check(inode);
 	}
 	spin_unlock(&idx_vols_lock);
+	idx_vq_add(sb);
 	if (!nexus_nm_sb_watch_get(sb)) {
+		idx_vq_remove(sb);
 		mutex_unlock(&idx_vols_create);
 		kfree(v);
 		return -EOPNOTSUPP;
@@ -2004,6 +2008,7 @@ void nexus_index_sb_gone(struct super_block *sb)
 {
 	struct idx_vol *v;
 
+	idx_vq_remove(sb);
 	spin_lock(&idx_vols_lock);
 	v = idx_vol_lookup(sb);
 	if (v)
@@ -2011,6 +2016,435 @@ void nexus_index_sb_gone(struct super_block *sb)
 	idx_vol_recompute_conflicts();
 	spin_unlock(&idx_vols_lock);
 	kfree(v);
+}
+
+
+/* Foreign changes on a volume with an index in use are applied per inode by
+ * a worker; the handler only queues. A full queue or a failed allocation
+ * falls back to a volume-wide rebuild. */
+#define IDX_Q_MAX	4096
+
+struct idx_qitem {
+	struct list_head	list;
+	struct inode		*inode;		/* igrab'd; NULL for a delete */
+	u64			ino;
+	u64			parent;		/* 0: take it from the dentry */
+	int			op;
+	char			name[];		/* xattr events: index name */
+};
+
+struct idx_vq {
+	struct list_head	list;
+	struct super_block	*sb;
+	struct list_head	items;
+	unsigned int		n;
+	bool			draining;
+	bool			dying;
+	wait_queue_head_t	wq;
+};
+
+static LIST_HEAD(idx_vqs);
+static LIST_HEAD(idx_q_trash);
+static DEFINE_SPINLOCK(idx_vq_lock);
+static void idx_q_work_fn(struct work_struct *work);
+static DECLARE_WORK(idx_q_work, idx_q_work_fn);
+
+/* Caller holds idx_vq_lock. */
+static struct idx_vq *idx_vq_find(struct super_block *sb)
+{
+	struct idx_vq *q;
+
+	list_for_each_entry(q, &idx_vqs, list)
+		if (q->sb == sb)
+			return q;
+	return NULL;
+}
+
+static void idx_q_free_items(struct list_head *items)
+{
+	struct idx_qitem *it, *tmp;
+
+	list_for_each_entry_safe(it, tmp, items, list) {
+		list_del(&it->list);
+		if (it->inode)
+			iput(it->inode);
+		kfree(it);
+	}
+}
+
+static void idx_vq_add(struct super_block *sb)
+{
+	struct idx_vq *q, *dup;
+	unsigned long flags;
+
+	q = kzalloc(sizeof(*q), GFP_KERNEL);
+	if (!q)
+		return;
+	q->sb = sb;
+	INIT_LIST_HEAD(&q->items);
+	init_waitqueue_head(&q->wq);
+	spin_lock_irqsave(&idx_vq_lock, flags);
+	dup = idx_vq_find(sb);
+	if (!dup)
+		list_add_tail(&q->list, &idx_vqs);
+	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	if (dup)
+		kfree(q);
+}
+
+/* Drops what is queued and waits for a drain in progress, so no item
+ * outlives the superblock. */
+static void idx_vq_remove(struct super_block *sb)
+{
+	struct idx_vq *q;
+	LIST_HEAD(drop);
+	unsigned long flags;
+
+	spin_lock_irqsave(&idx_vq_lock, flags);
+	q = idx_vq_find(sb);
+	if (q) {
+		q->dying = true;
+		list_splice_init(&q->items, &drop);
+		q->n = 0;
+	}
+	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	if (!q)
+		return;
+	idx_q_free_items(&drop);
+	wait_event(q->wq, !READ_ONCE(q->draining));
+	spin_lock_irqsave(&idx_vq_lock, flags);
+	list_del(&q->list);
+	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	kfree(q);
+}
+
+/* Atomic context. */
+void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
+		       const char *xattr_name)
+{
+	struct idx_qitem *it, *last;
+	struct idx_vq *q;
+	const char *name = "";
+	unsigned long flags;
+	bool overflow = false;
+
+	if (!inode || !inode->i_sb)
+		return;
+	if (op == NEXUS_IDX_EV_XATTR) {
+		if (!xattr_name || !nexus_xattr_is_prefixed(xattr_name))
+			return;
+		name = nexus_xattr_strip(xattr_name);
+		if (!name[0])
+			return;
+	}
+
+	spin_lock_irqsave(&idx_vq_lock, flags);
+	q = idx_vq_find(inode->i_sb);
+	if (q && q->dying) {
+		spin_unlock_irqrestore(&idx_vq_lock, flags);
+		return;
+	}
+	if (q && !list_empty(&q->items)) {
+		last = list_last_entry(&q->items, struct idx_qitem, list);
+		if (last->op == op && last->ino == inode->i_ino
+		    && !strcmp(last->name, name)) {
+			spin_unlock_irqrestore(&idx_vq_lock, flags);
+			return;
+		}
+	}
+	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	if (!q)
+		goto dirty;
+
+	it = kmalloc(sizeof(*it) + strlen(name) + 1, GFP_ATOMIC);
+	if (!it)
+		goto drop_all;
+	it->op = op;
+	it->ino = inode->i_ino;
+	it->parent = parent_ino;
+	strcpy(it->name, name);
+	it->inode = NULL;
+	if (op != NEXUS_IDX_EV_DELETE) {
+		it->inode = igrab(inode);
+		if (!it->inode) {
+			kfree(it);
+			return;
+		}
+	}
+
+	spin_lock_irqsave(&idx_vq_lock, flags);
+	q = idx_vq_find(inode->i_sb);
+	if (!q || q->dying) {
+		list_add(&it->list, &idx_q_trash);
+		spin_unlock_irqrestore(&idx_vq_lock, flags);
+		goto kick;
+	}
+	if (q->n >= IDX_Q_MAX) {
+		overflow = true;
+		list_splice_init(&q->items, &idx_q_trash);
+		q->n = 0;
+		list_add(&it->list, &idx_q_trash);
+	} else {
+		list_add_tail(&it->list, &q->items);
+		q->n++;
+	}
+	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	if (overflow)
+		goto dirty;
+kick:
+	queue_work(nexus_wq, &idx_q_work);
+	return;
+
+drop_all:
+	spin_lock_irqsave(&idx_vq_lock, flags);
+	q = idx_vq_find(inode->i_sb);
+	if (q) {
+		list_splice_init(&q->items, &idx_q_trash);
+		q->n = 0;
+	}
+	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	queue_work(nexus_wq, &idx_q_work);
+dirty:
+	nexus_index_mark_dirty(inode);
+}
+
+struct idx_nm {
+	struct list_head	list;
+	char			name[256];
+};
+
+struct idx_names {
+	struct dir_context	ctx;
+	struct list_head	names;
+	int			err;
+};
+
+static bool idx_names_actor(struct dir_context *ctx, const char *dname,
+			    int namlen, loff_t off, u64 ino,
+			    unsigned int type)
+{
+	struct idx_names *in = container_of(ctx, struct idx_names, ctx);
+	struct idx_nm *n;
+
+	if (type != DT_REG || namlen <= 0 || namlen >= 256)
+		return true;
+	if (namlen > 5 && !memcmp(dname + namlen - 5, IDX_DATA_SUFFIX, 5))
+		return true;
+	if (namlen > 4 && !memcmp(dname + namlen - 4, ".jnl", 4))
+		return true;
+	if (namlen > 6 && !memcmp(dname + namlen - 6, ".dirty", 6))
+		return true;
+	n = kmalloc(sizeof(*n), GFP_KERNEL);
+	if (!n) {
+		in->err = -ENOMEM;
+		return false;
+	}
+	memcpy(n->name, dname, namlen);
+	n->name[namlen] = '\0';
+	list_add_tail(&n->list, &in->names);
+	return true;
+}
+
+/* The index names of a volume, listed from its store directory. */
+static int idx_list_names(struct inode *root, struct list_head *out)
+{
+	struct idx_names in = { .names = LIST_HEAD_INIT(in.names) };
+	char uuid[UUID_STR_LEN];
+	char dir[IDX_PATH_MAX];
+	const struct cred *old;
+	struct file *f;
+	struct cred *c;
+	int ret;
+
+	INIT_LIST_HEAD(out);
+	ret = nexus_uuid_for_inode(root, uuid);
+	if (ret)
+		return ret;
+	ret = build_data_dir_path(uuid, dir, sizeof(dir));
+	if (ret)
+		return ret;
+	c = idx_store_creds(&old);
+	if (!c)
+		return -ENOMEM;
+	in.ctx.actor = idx_names_actor;
+	f = idx_open_dir(dir);
+	if (IS_ERR(f)) {
+		ret = PTR_ERR(f);
+	} else if (f) {
+		ret = iterate_dir(f, &in.ctx);
+		fput(f);
+	}
+	idx_store_creds_put(c, old);
+	if (!ret)
+		ret = in.err;
+	list_splice_tail_init(&in.names, out);
+	return ret;
+}
+
+static void idx_names_free(struct list_head *names)
+{
+	struct idx_nm *n, *tmp;
+
+	list_for_each_entry_safe(n, tmp, names, list) {
+		list_del(&n->list);
+		kfree(n);
+	}
+}
+
+/* Re-put one inode's record for an index from its current xattr.
+ * remove_gone: drop the record when the attribute is absent. */
+static int idx_q_reput(struct inode *root, struct dentry *d,
+		       struct inode *inode, u64 parent, const char *name,
+		       bool remove_gone)
+{
+	char xn[XATTR_NAME_MAX + 1];
+	ssize_t sz, got;
+	u8 *buf;
+	int ret;
+
+	ret = nexus_xattr_build(name, strlen(name), xn, sizeof(xn));
+	if (ret)
+		return 0;
+	sz = vfs_getxattr(&nop_mnt_idmap, d, xn, NULL, 0);
+	if (sz < 0 && sz != -ENODATA && sz != -ERANGE)
+		return sz == -EOPNOTSUPP ? 0 : (int)sz;
+	if (sz <= 4 || sz > 4 + IDX_VALUE_MAX) {
+		if (remove_gone)
+			return nexus_index_content_remove(root, name,
+							  inode->i_ino);
+		return 0;
+	}
+	buf = kvmalloc(sz, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	got = vfs_getxattr(&nop_mnt_idmap, d, xn, buf, sz);
+	if (got > 4) {
+		__le32 type;
+
+		memcpy(&type, buf, sizeof(type));
+		ret = nexus_index_content_update(inode, name, inode->i_ino,
+				parent, buf + 4, (size_t)got - 4,
+				le32_to_cpu(type));
+		if (ret == -EINVAL || ret == -EOPNOTSUPP)
+			ret = 0;
+	} else if (got == -ENODATA && remove_gone) {
+		ret = nexus_index_content_remove(root, name, inode->i_ino);
+	} else {
+		ret = got < 0 ? (int)got : 0;
+	}
+	kvfree(buf);
+	return ret;
+}
+
+static int idx_q_apply(struct inode *root, struct idx_qitem *it,
+		       struct list_head *names, bool *have_names)
+{
+	struct dentry *d = NULL;
+	struct idx_nm *n;
+	u64 parent = it->parent;
+	int ret = 0, e;
+
+	if (it->op == NEXUS_IDX_EV_DELETE) {
+		if (!*have_names) {
+			ret = idx_list_names(root, names);
+			if (ret)
+				return ret;
+			*have_names = true;
+		}
+		list_for_each_entry(n, names, list) {
+			e = nexus_index_content_remove(root, n->name, it->ino);
+			if (e)
+				ret = e;
+		}
+		return ret;
+	}
+
+	d = d_find_alias(it->inode);
+	if (!d)
+		return 0;	/* unlinked since */
+	if (!parent) {
+		struct dentry *p = dget_parent(d);
+
+		if (d_inode(p))
+			parent = d_inode(p)->i_ino;
+		dput(p);
+	}
+
+	if (it->op == NEXUS_IDX_EV_XATTR) {
+		ret = idx_q_reput(root, d, it->inode, parent, it->name, true);
+	} else {
+		if (!*have_names) {
+			ret = idx_list_names(root, names);
+			if (ret)
+				goto out;
+			*have_names = true;
+		}
+		list_for_each_entry(n, names, list) {
+			e = idx_q_reput(root, d, it->inode, parent, n->name,
+					false);
+			if (e)
+				ret = e;
+		}
+	}
+out:
+	dput(d);
+	return ret;
+}
+
+static void idx_q_drain(struct super_block *sb, struct list_head *batch)
+{
+	struct inode *root = sb->s_root ? d_inode(sb->s_root) : NULL;
+	struct list_head names;
+	bool have_names = false;
+	bool err = !root;
+	struct idx_qitem *it, *tmp;
+
+	INIT_LIST_HEAD(&names);
+	list_for_each_entry_safe(it, tmp, batch, list) {
+		if (root && idx_q_apply(root, it, &names, &have_names))
+			err = true;
+		list_del(&it->list);
+		if (it->inode)
+			iput(it->inode);
+		kfree(it);
+	}
+	idx_names_free(&names);
+	if (err && root)
+		nexus_index_mark_dirty(root);
+}
+
+static void idx_q_work_fn(struct work_struct *work)
+{
+	for (;;) {
+		struct idx_vq *q, *found = NULL;
+		LIST_HEAD(batch);
+		LIST_HEAD(trash);
+		unsigned long flags;
+
+		spin_lock_irqsave(&idx_vq_lock, flags);
+		list_splice_init(&idx_q_trash, &trash);
+		list_for_each_entry(q, &idx_vqs, list) {
+			if (!list_empty(&q->items) && !q->draining
+			    && !q->dying) {
+				found = q;
+				break;
+			}
+		}
+		if (found) {
+			list_splice_init(&found->items, &batch);
+			found->n = 0;
+			found->draining = true;
+		}
+		spin_unlock_irqrestore(&idx_vq_lock, flags);
+		idx_q_free_items(&trash);
+		if (!found)
+			break;
+		idx_q_drain(found->sb, &batch);
+		spin_lock_irqsave(&idx_vq_lock, flags);
+		found->draining = false;
+		spin_unlock_irqrestore(&idx_vq_lock, flags);
+		wake_up(&found->wq);
+	}
 }
 
 /* Content API: attr hook, query path, stat */
@@ -3104,6 +3538,8 @@ int nexus_index_init(void)
 void nexus_index_exit(void)
 {
 	cancel_work_sync(&idx_dirty_work);
+	cancel_work_sync(&idx_q_work);
+	idx_q_free_items(&idx_q_trash);
 	for (;;) {
 		struct idx_kick *k = list_first_entry_or_null(&idx_kicks,
 						struct idx_kick, list);
