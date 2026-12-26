@@ -26,6 +26,11 @@
 #include <linux/rwsem.h>
 #include <linux/stringhash.h>
 #include <linux/bitops.h>
+#include <linux/nsproxy.h>
+#include <linux/fs_struct.h>
+#include <linux/sched/task.h>
+#include <linux/pid.h>
+#include <linux/pid_namespace.h>
 
 #include "index.h"
 #include "index_order.h"
@@ -60,12 +65,17 @@ struct idx_ent {
 
 static DEFINE_MUTEX(idx_migrate_lock);
 
+static bool idx_store_ctx_ok(void);
+
 static int resolve_target(int target_fd, struct file **filep,
 			  struct inode **inodep, char uuid[UUID_STR_LEN])
 {
 	struct file *f;
 	struct inode *inode;
 	int ret;
+
+	if (!idx_store_ctx_ok())
+		return -EPERM;
 
 	f = fget(target_fd);
 	if (!f)
@@ -183,11 +193,52 @@ static int build_marker_path(const char *dir, const char *name,
 	return 0;
 }
 
+/* Store paths are absolute: resolve them only where they mean what init
+ * sees, never in a private mount namespace or under a chroot. */
+static bool idx_store_ctx_ok(void)
+{
+	struct path root, init_root = { };
+	struct task_struct *init;
+	struct pid *pid;
+	bool ok = false;
+
+	if (current->flags & PF_KTHREAD)
+		return true;
+
+	rcu_read_lock();
+	pid = get_pid(find_pid_ns(1, &init_pid_ns));
+	rcu_read_unlock();
+	init = get_pid_task(pid, PIDTYPE_PID);
+	put_pid(pid);
+	if (!init)
+		return false;
+
+	task_lock(init);
+	if (init->fs && init->nsproxy && current->nsproxy
+	    && init->nsproxy->mnt_ns == current->nsproxy->mnt_ns) {
+		get_fs_root(init->fs, &init_root);
+		ok = true;
+	}
+	task_unlock(init);
+	put_task_struct(init);
+	if (!ok)
+		return false;
+
+	get_fs_root(current->fs, &root);
+	ok = path_equal(&root, &init_root);
+	path_put(&root);
+	path_put(&init_root);
+	return ok;
+}
+
 /* The store is written by the kernel, whoever the caller is. */
 static struct cred *idx_store_creds(const struct cred **old)
 {
-	struct cred *c = prepare_creds();
+	struct cred *c;
 
+	if (!idx_store_ctx_ok())
+		return NULL;
+	c = prepare_creds();
 	if (!c)
 		return NULL;
 	c->fsuid = GLOBAL_ROOT_UID;
@@ -2657,9 +2708,14 @@ int nexus_index_content_update(struct inode *inode, const char *index_name,
 			       u32 value_type)
 {
 	const struct cred *old;
-	struct cred *c = idx_store_creds(&old);
+	struct cred *c;
 	int ret;
 
+	if (!idx_store_ctx_ok()) {
+		nexus_index_mark_dirty(inode);
+		return 0;
+	}
+	c = idx_store_creds(&old);
 	if (!c)
 		return -ENOMEM;
 	ret = __nexus_index_content_update(inode, index_name, node_ino,
@@ -2673,9 +2729,14 @@ int nexus_index_content_remove(struct inode *volume_root,
 			       const char *index_name, u64 node_ino)
 {
 	const struct cred *old;
-	struct cred *c = idx_store_creds(&old);
+	struct cred *c;
 	int ret;
 
+	if (!idx_store_ctx_ok()) {
+		nexus_index_mark_dirty(volume_root);
+		return 0;
+	}
+	c = idx_store_creds(&old);
 	if (!c)
 		return -ENOMEM;
 	ret = __nexus_index_content_remove(volume_root, index_name, node_ino);
