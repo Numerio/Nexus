@@ -68,6 +68,8 @@ static DEFINE_MUTEX(idx_migrate_lock);
 
 static bool idx_store_ctx_ok(void);
 
+static int idx_vol_check(struct inode *inode);
+
 static int resolve_target(int target_fd, struct file **filep,
 			  struct inode **inodep, char uuid[UUID_STR_LEN])
 {
@@ -88,6 +90,12 @@ static int resolve_target(int target_fd, struct file **filep,
 	if (ret) {
 		fput(f);
 		return (ret == -ENODATA) ? -EOPNOTSUPP : ret;
+	}
+
+	ret = idx_vol_check(inode);
+	if (ret) {
+		fput(f);
+		return ret;
 	}
 
 	*filep  = f;
@@ -1821,6 +1829,7 @@ struct idx_vol {
 	struct list_head	list;
 	struct super_block	*sb;
 	char			uuid[UUID_STR_LEN];
+	bool			conflict;
 };
 
 static LIST_HEAD(idx_vols);
@@ -1838,10 +1847,50 @@ static struct idx_vol *idx_vol_lookup(struct super_block *sb)
 	return NULL;
 }
 
+/* Two live superblocks with one uuid would share a store directory:
+ * both are refused. Caller holds idx_vols_lock. Returns true when a
+ * new conflict appeared. */
+static bool idx_vol_recompute_conflicts(void)
+{
+	struct idx_vol *a, *b;
+	bool fresh = false;
+
+	list_for_each_entry(a, &idx_vols, list) {
+		bool c = false;
+
+		list_for_each_entry(b, &idx_vols, list)
+			if (a != b && !strcmp(a->uuid, b->uuid)) {
+				c = true;
+				break;
+			}
+		if (c && !a->conflict)
+			fresh = true;
+		a->conflict = c;
+	}
+	return fresh;
+}
+
+/* -EOPNOTSUPP on a conflicting volume, so queries walk. */
+static int idx_vol_check(struct inode *inode)
+{
+	struct idx_vol *v;
+	int ret = 0;
+
+	if (!inode || !inode->i_sb)
+		return 0;
+	spin_lock(&idx_vols_lock);
+	v = idx_vol_lookup(inode->i_sb);
+	if (v && v->conflict)
+		ret = -EOPNOTSUPP;
+	spin_unlock(&idx_vols_lock);
+	return ret;
+}
+
 static int idx_vol_register(struct inode *inode)
 {
 	struct super_block *sb;
 	struct idx_vol *v;
+	bool fresh;
 	int ret;
 
 	if (!inode || !inode->i_sb)
@@ -1850,9 +1899,10 @@ static int idx_vol_register(struct inode *inode)
 
 	spin_lock(&idx_vols_lock);
 	v = idx_vol_lookup(sb);
+	ret = (v && v->conflict) ? -EOPNOTSUPP : 0;
 	spin_unlock(&idx_vols_lock);
 	if (v)
-		return 0;
+		return ret;
 
 	v = kzalloc(sizeof(*v), GFP_KERNEL);
 	if (!v)
@@ -1870,7 +1920,7 @@ static int idx_vol_register(struct inode *inode)
 		spin_unlock(&idx_vols_lock);
 		mutex_unlock(&idx_vols_create);
 		kfree(v);
-		return 0;
+		return idx_vol_check(inode);
 	}
 	spin_unlock(&idx_vols_lock);
 	if (!nexus_nm_sb_watch_get(sb)) {
@@ -1880,9 +1930,14 @@ static int idx_vol_register(struct inode *inode)
 	}
 	spin_lock(&idx_vols_lock);
 	list_add_tail(&v->list, &idx_vols);
+	fresh = idx_vol_recompute_conflicts();
+	ret = v->conflict ? -EOPNOTSUPP : 0;
 	spin_unlock(&idx_vols_lock);
 	mutex_unlock(&idx_vols_create);
-	return 0;
+	if (fresh)
+		pr_warn_ratelimited("nexus_idx: volumes share uuid %s, indexes disabled on both\n",
+				    v->uuid);
+	return ret;
 }
 
 /* The superblock is going away and its watch with it (mark teardown). */
@@ -1894,6 +1949,7 @@ void nexus_index_sb_gone(struct super_block *sb)
 	v = idx_vol_lookup(sb);
 	if (v)
 		list_del(&v->list);
+	idx_vol_recompute_conflicts();
 	spin_unlock(&idx_vols_lock);
 	kfree(v);
 }
@@ -2847,9 +2903,13 @@ int nexus_index_tree_apply_put(struct inode *inode, const char *index_name,
 			       u32 rec_flags, u8 size_bucket, u8 mtime_bucket)
 {
 	const struct cred *old;
-	struct cred *c = idx_store_creds(&old);
+	struct cred *c;
 	int ret;
 
+	ret = idx_vol_check(inode);
+	if (ret)
+		return ret;
+	c = idx_store_creds(&old);
 	if (!c)
 		return -ENOMEM;
 	ret = __nexus_index_tree_apply_put(inode, index_name, node_ino,
@@ -2864,9 +2924,13 @@ int nexus_index_tree_apply_remove(struct inode *volume_root,
 				  const char *index_name, u64 node_ino)
 {
 	const struct cred *old;
-	struct cred *c = idx_store_creds(&old);
+	struct cred *c;
 	int ret;
 
+	ret = idx_vol_check(volume_root);
+	if (ret)
+		return ret;
+	c = idx_store_creds(&old);
 	if (!c)
 		return -ENOMEM;
 	ret = __nexus_index_tree_apply_remove(volume_root, index_name,
@@ -2879,9 +2943,12 @@ u64 nexus_index_content_size(struct inode *volume_root,
 			     const char *index_name)
 {
 	const struct cred *old;
-	struct cred *c = idx_store_creds(&old);
+	struct cred *c;
 	u64 ret;
 
+	if (idx_vol_check(volume_root))
+		return 0;
+	c = idx_store_creds(&old);
 	if (!c)
 		return 0;
 	ret = __nexus_index_content_size(volume_root, index_name);
@@ -2898,7 +2965,9 @@ int nexus_index_probe(struct inode *volume_root, const char *index_name,
 
 	if (!volume_root || !index_name)
 		return -EINVAL;
-	ret = idx_visible_adopt(volume_root, index_name);
+	ret = idx_vol_check(volume_root);
+	if (!ret)
+		ret = idx_visible_adopt(volume_root, index_name);
 	if (ret)
 		return ret;
 	c = idx_store_creds(&old);
@@ -2920,7 +2989,9 @@ int nexus_index_enum(struct inode *volume_root, const char *index_name,
 
 	if (!volume_root || !index_name)
 		return -EINVAL;
-	ret = idx_visible_adopt(volume_root, index_name);
+	ret = idx_vol_check(volume_root);
+	if (!ret)
+		ret = idx_visible_adopt(volume_root, index_name);
 	if (ret)
 		return ret;
 	c = idx_store_creds(&old);
