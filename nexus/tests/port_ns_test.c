@@ -24,12 +24,12 @@ nested(void)
 	int st;
 
 	pns_table_init(&table);
-	CHECK(pns_create_session(&table, 0, 1, 0, &a) == PNS_OK);
-	CHECK(pns_create_session(&table, 1000, 2, a, &b) == PNS_OK);
-	CHECK(pns_create_session(&table, 1000, 3, b, &c) == PNS_OK);
-	CHECK(pns_create_session(&table, 1000, 4, a, &sib) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 1, 0, 0, &a) == PNS_OK);
+	CHECK(pns_create_session(&table, 1000, 2, a, a, &b) == PNS_OK);
+	CHECK(pns_create_session(&table, 1000, 3, b, b, &c) == PNS_OK);
+	CHECK(pns_create_session(&table, 1000, 4, a, a, &sib) == PNS_OK);
 	CHECK(pns_parent(&table, c) == b && pns_depth(&table, c) == 3);
-	CHECK(pns_create_session(&table, 1, 5, 9999, &n)
+	CHECK(pns_create_session(&table, 1, 5, 9999, 9999, &n)
 		== PNS_ERR_NOT_FOUND);
 
 	/* join: own ns or direct child only */
@@ -47,9 +47,10 @@ nested(void)
 	CHECK(pns_gate_edge(&table, a, 2, c) == PNS_GATE_VISIBLE);
 	CHECK(pns_gate_edge(&table, 0, 1, a) == PNS_GATE_VISIBLE);
 	CHECK(pns_gate_edge(&table, 0, 1, b) == PNS_GATE_HIDDEN);
-	/* siblings and descendants never */
+	/* siblings never; a descendant only through the creator rule */
 	CHECK(pns_gate_edge(&table, sib, 8, b) == PNS_GATE_HIDDEN);
-	CHECK(pns_gate_edge(&table, c, 8, a) == PNS_GATE_HIDDEN);
+	CHECK(pns_gate_edge(&table, c, 8, a) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, c, 8, sib) == PNS_GATE_HIDDEN);
 	/* elevation across an edge */
 	CHECK(pns_port_access(&table, a, 1, 1, b, 0) == PNS_ERR_DENIED);
 	CHECK(pns_port_access(&table, a, 1, 1, b, 1) == PNS_OK);
@@ -60,7 +61,7 @@ nested(void)
 	n = 0;
 	st = PNS_OK;
 	for (i = 0; i < PNS_MAX_DEPTH + 1 && st == PNS_OK; i++) {
-		st = pns_create_session(&table, 0, i + 1, n, &ids[i]);
+		st = pns_create_session(&table, 0, i + 1, n, n, &ids[i]);
 		n = ids[i];
 	}
 	CHECK(st == PNS_ERR_DEPTH && i == PNS_MAX_DEPTH + 1);
@@ -68,18 +69,18 @@ nested(void)
 	/* quotas: distinct from FULL, uid 0 exempt from the uid quota */
 	pns_table_init(&table);
 	for (i = 0; i < PNS_QUOTA_UID; i++)
-		CHECK(pns_create_session(&table, 7, i + 1, 0, &n) == PNS_OK);
-	CHECK(pns_create_session(&table, 7, 99, 0, &n) == PNS_ERR_QUOTA);
-	CHECK(pns_create_session(&table, 0, 99, 0, &n) == PNS_OK);
-	CHECK(pns_create_session(&table, 8, 100, 0, &n) == PNS_OK);
+		CHECK(pns_create_session(&table, 7, i + 1, 0, 0, &n) == PNS_OK);
+	CHECK(pns_create_session(&table, 7, 99, 0, 0, &n) == PNS_ERR_QUOTA);
+	CHECK(pns_create_session(&table, 0, 99, 0, 0, &n) == PNS_OK);
+	CHECK(pns_create_session(&table, 8, 100, 0, 0, &n) == PNS_OK);
 
 	/* many uids under one parent hit the parent quota */
 	pns_table_init(&table);
-	CHECK(pns_create_session(&table, 0, 1, 0, &a) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 1, 0, 0, &a) == PNS_OK);
 	for (i = 0; i < PNS_QUOTA_PARENT; i++)
-		CHECK(pns_create_session(&table, 100 + i, i + 2, a, &n)
+		CHECK(pns_create_session(&table, 100 + i, i + 2, a, a, &n)
 			== PNS_OK);
-	CHECK(pns_create_session(&table, 5000, 9, a, &n) == PNS_ERR_QUOTA);
+	CHECK(pns_create_session(&table, 5000, 9, a, a, &n) == PNS_ERR_QUOTA);
 }
 
 
@@ -89,12 +90,12 @@ lifecycle(void)
 	u32 p, a, b, c, i, old, again;
 
 	pns_table_init(&table);
-	CHECK(pns_create_session(&table, 0, 1, 0, &p) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 1, 0, 0, &p) == PNS_OK);
 	pns_team_attach(&table, p);
 
 	/* 300 create/join/leave cycles under one parent never hit a quota */
 	for (i = 0; i < 300; i++) {
-		CHECK(pns_create_session(&table, 1000, i + 10, p, &a)
+		CHECK(pns_create_session(&table, 1000, i + 10, p, p, &a)
 			== PNS_OK);
 		pns_team_move(&table, p, a);
 		pns_team_move(&table, a, p);
@@ -105,11 +106,11 @@ lifecycle(void)
 	CHECK(pns_is_keyed(&table, p));
 
 	/* a freed slot reused gets a new id; the old id stays dead */
-	CHECK(pns_create_session(&table, 1000, 77, p, &old) == PNS_OK);
+	CHECK(pns_create_session(&table, 1000, 77, p, p, &old) == PNS_OK);
 	pns_team_attach(&table, old);
 	pns_team_detach(&table, old);
 	CHECK(!pns_is_keyed(&table, old));
-	CHECK(pns_create_session(&table, 1000, 78, p, &again) == PNS_OK);
+	CHECK(pns_create_session(&table, 1000, 78, p, p, &again) == PNS_OK);
 	CHECK(again != old && (again & PNS_SLOT_MASK) == (old & PNS_SLOT_MASK));
 	CHECK(pns_gate_edge(&table, old, 8, again) == PNS_GATE_HIDDEN);
 	CHECK(pns_gate_edge(&table, old, 8, p) == PNS_GATE_HIDDEN);
@@ -117,8 +118,8 @@ lifecycle(void)
 
 	/* a namespace with a live child is kept, then freed with it */
 	pns_table_init(&table);
-	CHECK(pns_create_session(&table, 0, 1, 0, &a) == PNS_OK);
-	CHECK(pns_create_session(&table, 0, 2, a, &b) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 1, 0, 0, &a) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 2, a, a, &b) == PNS_OK);
 	pns_team_attach(&table, a);
 	pns_team_attach(&table, b);
 	pns_team_detach(&table, a);
@@ -135,6 +136,43 @@ lifecycle(void)
 }
 
 
+static void
+creator(void)
+{
+	u32 s, c, g, sib, ss;
+
+	pns_table_init(&table);
+	CHECK(pns_create_session(&table, 0, 1, 0, 0, &s) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 2, 0, 0, &sib) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 3, s, s, &c) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 4, c, c, &g) == PNS_OK);
+
+	/* ns 0 created s and sib: sees the whole subtree, not itself above */
+	CHECK(pns_gate_edge(&table, s, 0, 0) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, g, 0, 0) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, sib, 0, 0) == PNS_GATE_VISIBLE);
+	/* s sees child and grandchild, not its sibling */
+	CHECK(pns_gate_edge(&table, c, 0, s) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, g, 0, s) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, sib, 0, s) == PNS_GATE_HIDDEN);
+	CHECK(pns_gate_edge(&table, s, 0, sib) == PNS_GATE_HIDDEN);
+	/* child cannot see the parent's unflagged objects, nor up/sideways */
+	CHECK(pns_gate_edge(&table, s, 0, c) == PNS_GATE_HIDDEN);
+	CHECK(pns_gate_edge(&table, 0, 0, c) == PNS_GATE_HIDDEN);
+	CHECK(pns_gate_edge(&table, c, 0, g) == PNS_GATE_HIDDEN);
+	/* elevation still applies across the edge */
+	CHECK(pns_port_access(&table, c, 1, 0, s, 0) == PNS_ERR_DENIED);
+	CHECK(pns_port_access(&table, c, 1, 0, s, 1) == PNS_OK);
+	CHECK(pns_port_access(&table, c, 0, 0, s, 0) == PNS_OK);
+
+	/* a namespace created by someone else does not extend the view:
+	 * ss was created from sib but parented under s */
+	CHECK(pns_create_session(&table, 0, 5, s, sib, &ss) == PNS_OK);
+	CHECK(pns_gate_edge(&table, ss, 0, sib) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, ss, 0, s) == PNS_GATE_HIDDEN);
+}
+
+
 int
 main(void)
 {
@@ -143,9 +181,9 @@ main(void)
 	pns_table_init(&table);
 	CHECK(pns_uid_ns(&table, 1000, &uid_ns) == PNS_OK);
 	CHECK(pns_uid_ns(&table, 1000, &uid_ns2) == PNS_OK && uid_ns2 == uid_ns);
-	CHECK(pns_create_session(&table, 0, 0, 0, &sess) == PNS_ERR_INVALID);
-	CHECK(pns_create_session(&table, 0, 0x1234, 0, &sess) == PNS_OK);
-	CHECK(pns_create_session(&table, 0, 0x5678, 0, &other) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 0, 0, 0, &sess) == PNS_ERR_INVALID);
+	CHECK(pns_create_session(&table, 0, 0x1234, 0, 0, &sess) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 0x5678, 0, 0, &other) == PNS_OK);
 	CHECK(sess != other);
 
 	CHECK(!pns_is_keyed(&table, 0));
@@ -167,6 +205,7 @@ main(void)
 
 	nested();
 	lifecycle();
+	creator();
 
 	printf(failures ? "port_ns: %d failures\n" : "port_ns: ok\n", failures);
 	return failures != 0;

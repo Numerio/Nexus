@@ -38,7 +38,7 @@ pns_lookup(struct pns_table* table, u32 id)
 
 static int
 pns_alloc_slot(struct pns_table* table, u32 uid, u64 key, u32 parent,
-	int check_quota, u32* out_id)
+	u32 creator_ns, int check_quota, u32* out_id)
 {
 	struct pns_namespace* p = NULL;
 	u32 i, depth = 1, free_slots = 0, first_free = 0, by_uid = 0;
@@ -80,6 +80,7 @@ pns_alloc_slot(struct pns_table* table, u32 uid, u64 key, u32 parent,
 
 	i = first_free;
 	table->slots[i].id = (table->slots[i].gen << PNS_SLOT_BITS) | (i + 1);
+	table->slots[i].creator_ns = creator_ns;
 	table->slots[i].teams = 0;
 	table->slots[i].children = 0;
 	table->slots[i].owner_uid = uid;
@@ -105,17 +106,17 @@ pns_uid_ns(struct pns_table* table, u32 uid, u32* out_id)
 			return PNS_OK;
 		}
 	}
-	return pns_alloc_slot(table, uid, 0, 0, 0, out_id);
+	return pns_alloc_slot(table, uid, 0, 0, 0, 0, out_id);
 }
 
 
 int
 pns_create_session(struct pns_table* table, u32 uid, u64 key, u32 parent,
-	u32* out_id)
+	u32 creator_ns, u32* out_id)
 {
 	if (key == 0)
 		return PNS_ERR_INVALID;
-	return pns_alloc_slot(table, uid, key, parent, 1, out_id);
+	return pns_alloc_slot(table, uid, key, parent, creator_ns, 1, out_id);
 }
 
 
@@ -226,6 +227,7 @@ pns_gate(u32 port_ns, u32 team_ns)
 int
 pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth, u32 team_ns)
 {
+	struct pns_namespace* ns;
 	u32 cur = team_ns, d;
 
 	if (port_ns == team_ns)
@@ -236,6 +238,17 @@ pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth, u32 team_ns)
 			return PNS_GATE_VISIBLE;
 	}
 
+	/* Creator rule: the creating namespace sees down through keyed
+	 * namespaces, up to but excluding its own. */
+	cur = port_ns;
+	for (d = 0; d < PNS_MAX_DEPTH && cur != team_ns; d++) {
+		ns = pns_lookup(table, cur);
+		if (ns == NULL || ns->key == 0)
+			break;
+		if (ns->creator_ns == team_ns)
+			return PNS_GATE_VISIBLE;
+		cur = ns->parent;
+	}
 	return PNS_GATE_HIDDEN;
 }
 

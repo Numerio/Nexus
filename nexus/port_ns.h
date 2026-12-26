@@ -21,7 +21,9 @@
  * with no namespace). A team sees only ports of its own namespace, plus
  * ports of an ancestor namespace flagged service-visible for at least the
  * number of edges between them; that path still honours elevation. Sibling
- * and descendant namespaces are never visible. A namespace is joined only
+ * and descendant namespaces are never visible, except that the namespace
+ * a keyed namespace was created from (creator_ns) sees it and, walking
+ * up through keyed ancestors, every namespace below its own. A namespace is joined only
  * from its own namespace or its direct parent. A keyed namespace is freed
  * when its last team leaves and it has no child namespaces.
  */
@@ -61,6 +63,7 @@ struct pns_namespace {
 	u64	key;		/* 0 = uid namespace; else session token */
 	u32	parent;		/* 0 = root */
 	u32	depth;		/* 1 = child of the root */
+	u32	creator_ns;	/* namespace of the creating team */
 	u32	teams;		/* teams currently placed here */
 	u32	children;	/* live child namespaces */
 	u32	gen;		/* bumped each time the slot is freed */
@@ -88,7 +91,7 @@ enum {
 void pns_table_init(struct pns_table* table);
 int pns_uid_ns(struct pns_table* table, u32 uid, u32* out_id);
 int pns_create_session(struct pns_table* table, u32 uid, u64 key,
-			u32 parent, u32* out_id);
+			u32 parent, u32 creator_ns, u32* out_id);
 /* Team placement counts. A keyed namespace with no teams and no child
  * namespaces is freed when its last team leaves; keyless uid namespaces
  * and the root are permanent. Ids that are 0 or unknown are ignored. */

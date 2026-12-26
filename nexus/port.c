@@ -281,7 +281,7 @@ long nexus_ns_create(struct nexus_team *team, unsigned long arg)
 	nexus_pns_init_locked();
 	status = pns_create_session(&nexus_pns_table,
 		from_kuid(&init_user_ns, current_uid()), data.key, data.parent,
-		&data.id);
+		data.parent, &data.id);
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 
 	switch (status) {
