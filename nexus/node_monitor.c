@@ -728,6 +728,11 @@ static void send_queued_notifications(void)
 		queue_work(nm_dispatch_wq, &nm_dispatch_work_item);
 }
 
+static void nm_tagalong_rehome_queue(struct nexus_mark *mark,
+	struct inode *inode, struct dentry *ev_dentry, struct vfsmount *ev_mnt,
+	port_id port, uint32_t token, const struct cred *cred,
+	struct mnt_idmap *idmap);
+
 struct listener_snapshot {
 	port_id port;
 	uint32_t token;
@@ -2698,6 +2703,12 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_REACHABLE, NULL, node_dentry);
 			}
 
+			if ((mask & FS_MOVE_SELF) && (lflags & B_WATCH_NAME)
+			    && snap[i].tagalong_armed)
+				nm_tagalong_rehome_queue(mark, inode, ev_dentry,
+					ev_mnt, snap[i].port, snap[i].token, snap[i].cred,
+					snap[i].idmap);
+
 			// FS_DELETE_SELF -> B_ENTRY_REMOVED for the watched node
 			// itself, for B_WATCH_NAME receivers on a file.
 			if ((mask & FS_DELETE_SELF) && (lflags & B_WATCH_NAME)
@@ -3211,6 +3222,251 @@ static uint32_t flags_to_fsnotify_mask(uint32_t flags)
 	(B_WATCH_NAME | B_WATCH_STAT | B_WATCH_ATTR | B_WATCH_DIRECTORY \
 	 | B_WATCH_CHILDREN | B_WATCH_MOUNT | B_WATCH_INTERIM_STAT)
 
+/* Install (or find) a tag-along listener for node `inode` (dentry
+ * `fdent`) on its parent directory's mark. Returns 0 installed, 1 already
+ * covered, <0 when none could be installed (degraded emit stays). */
+static int nm_tagalong_install(struct vfsmount *mnt, struct dentry *fdent,
+	struct inode *inode, port_id port, uint32_t token,
+	const struct cred *cred, struct mnt_idmap *idmap)
+{
+	struct dentry *pdent = dget_parent(fdent);
+	struct inode *pinode = pdent ? d_inode(pdent) : NULL;
+	struct nexus_mark *pmark;
+	struct nexus_listener *existing = NULL, *l, *tagalong = NULL;
+	unsigned long flags;
+	int ret = -ENOENT;
+
+	if (!pinode || pinode == inode) {
+		dput(pdent);
+		return ret;
+	}
+
+	pmark = find_or_create_mark(pinode,
+		FS_MOVED_FROM | FS_MOVED_TO | FS_DELETE | FS_CREATE);
+	if (IS_ERR(pmark)) {
+		dput(pdent);
+		return PTR_ERR(pmark);
+	}
+
+	/* A tag-along-only mark has no identity: no vref and mount means no
+	 * dir or node in events. */
+	if (!pmark->mnt) {
+		struct vfsmount *pmnt = mntget(mnt);
+
+		spin_lock_irqsave(&pmark->lock, flags);
+		if (!pmark->mnt) {
+			pmark->mnt = pmnt;
+			pmnt = NULL;
+		}
+		spin_unlock_irqrestore(&pmark->lock, flags);
+		if (pmnt)
+			mntput(pmnt);
+	}
+	if (pmark->vref_id < 0) {
+		struct path pp = { .mnt = mnt, .dentry = pdent };
+		int32_t pv = nexus_vref_create_from_path(&pp,
+			NM_CHILD_VREF_MODE);
+
+		spin_lock_irqsave(&pmark->lock, flags);
+		if (pmark->vref_id < 0 && pv >= 0) {
+			pmark->vref_id = pv;
+			pv = -1;
+		}
+		spin_unlock_irqrestore(&pmark->lock, flags);
+		if (pv >= 0)
+			nexus_vref_drop_kernel_ref(pv);
+	}
+
+	spin_lock_irqsave(&pmark->lock, flags);
+	list_for_each_entry(l, &pmark->listeners, list) {
+		if (l->port != port || l->token != token)
+			continue;
+		/* An explicit parent watch covers us; so does a tagalong
+		 * already installed for this child (duplicate watch). */
+		if (!l->is_tagalong
+		    || (l->tagalong_dev == inode->i_sb->s_dev
+			&& l->tagalong_ino == inode->i_ino)) {
+			existing = l;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&pmark->lock, flags);
+
+	if (existing) {
+		ret = 1;
+	} else {
+		tagalong = kzalloc(sizeof(*tagalong), GFP_KERNEL);
+		if (tagalong) {
+			tagalong->port = port;
+			tagalong->token = token;
+			tagalong->flags = B_WATCH_NAME;
+			tagalong->cred = get_cred(cred);
+			tagalong->idmap = idmap;
+			tagalong->is_tagalong = true;
+			tagalong->tagalong_dev = inode->i_sb->s_dev;
+			tagalong->tagalong_ino = inode->i_ino;
+			spin_lock_irqsave(&pmark->lock, flags);
+			list_add(&tagalong->list, &pmark->listeners);
+			spin_unlock_irqrestore(&pmark->lock, flags);
+
+			/* Seed the child cache so a rename over this node
+			 * finds its vref. */
+			{
+				char cname[NAME_MAX + 1];
+
+				spin_lock(&fdent->d_lock);
+				strscpy(cname, fdent->d_name.name,
+					sizeof(cname));
+				spin_unlock(&fdent->d_lock);
+				nm_mark_get_or_mint_child_vref(pmark, fdent,
+					mnt, inode, cname);
+			}
+			ret = 0;
+		} else {
+			ret = -ENOMEM;
+		}
+	}
+
+	/* Balance find_or_create_mark's inc. */
+	fsnotify_put_mark(&pmark->fs_mark);
+	dput(pdent);
+	return ret;
+}
+
+/* Remove the tag-along for child (dev, ino) / port / token from whichever
+ * parent mark holds it, except from `keep`. Caller holds mark_mutex. An
+ * emptied mark is returned referenced in *destroy for the caller to
+ * destroy after dropping the mutex. */
+static bool nm_tagalong_remove_locked(dev_t dev, ino_t ino, port_id port,
+	uint32_t token, ino_t keep_ino, struct fsnotify_mark **destroy)
+{
+	struct fsnotify_mark *pfm;
+	unsigned long flags;
+
+	list_for_each_entry(pfm, &nexus_fsn_group->marks_list, g_list) {
+		struct nexus_mark *pmark = get_nexus_mark(pfm);
+		struct nexus_listener *pl, *ptmp;
+		bool removed_here = false;
+
+		if (keep_ino && pmark->device == dev && pmark->inode == keep_ino)
+			continue;
+		spin_lock_irqsave(&pmark->lock, flags);
+		list_for_each_entry_safe(pl, ptmp, &pmark->listeners, list) {
+			if (pl->is_tagalong && pl->port == port
+			    && pl->token == token
+			    && pl->tagalong_dev == dev
+			    && pl->tagalong_ino == ino) {
+				list_del(&pl->list);
+				nm_listener_free(pl);
+				removed_here = true;
+				break;
+			}
+		}
+		if (removed_here && list_empty(&pmark->listeners)) {
+			*destroy = pfm;
+			refcount_inc(&pfm->refcnt);
+		}
+		spin_unlock_irqrestore(&pmark->lock, flags);
+		if (removed_here)
+			return true;
+	}
+	return false;
+}
+
+/* After a node moved to a new parent, follow it: install the tag-along on
+ * the new parent's mark and drop the one on the old parent, so the next
+ * move is complete too. Runs after the complete move event went out. */
+static void nm_tagalong_rehome(struct nexus_mark *mark, struct inode *inode,
+	struct dentry *ev_dentry, struct vfsmount *ev_mnt, port_id port,
+	uint32_t token, const struct cred *cred, struct mnt_idmap *idmap)
+{
+	struct vfsmount *mnt = ev_mnt ? ev_mnt : mark->mnt;
+	struct dentry *dent = ev_dentry ? dget(ev_dentry)
+		: d_find_alias(inode);
+	struct fsnotify_mark *destroy = NULL;
+	struct dentry *pdent;
+	int r;
+
+	if (!dent || !mnt) {
+		dput(dent);
+		return;
+	}
+	pdent = dget_parent(dent);
+	r = nm_tagalong_install(mnt, dent, inode, port, token, cred, idmap);
+	if (r < 0) {
+		dput(pdent);
+		dput(dent);
+		return;
+	}
+	mutex_lock(&nexus_fsn_group->mark_mutex);
+	nm_tagalong_remove_locked(inode->i_sb->s_dev, inode->i_ino, port,
+		token, d_inode(pdent)->i_ino, &destroy);
+	mutex_unlock(&nexus_fsn_group->mark_mutex);
+	if (destroy) {
+		fsnotify_destroy_mark(destroy, nexus_fsn_group);
+		fsnotify_put_mark(destroy);
+	}
+	dput(pdent);
+	dput(dent);
+}
+
+/* Marks are never added or destroyed inside the event handler, which runs
+ * under the rename's locks: the re-home runs on the dispatch worker. */
+struct nm_rehome_work {
+	struct work_struct	 work;
+	struct dentry		*dent;
+	struct vfsmount		*mnt;
+	port_id			 port;
+	uint32_t		 token;
+	const struct cred	*cred;
+	struct mnt_idmap	*idmap;
+};
+
+static void nm_rehome_work_fn(struct work_struct *work)
+{
+	struct nm_rehome_work *rw =
+		container_of(work, struct nm_rehome_work, work);
+	struct inode *inode = d_inode(rw->dent);
+
+	if (inode)
+		nm_tagalong_rehome(NULL, inode, rw->dent, rw->mnt, rw->port,
+			rw->token, rw->cred, rw->idmap);
+	mnt_idmap_put(rw->idmap);
+	put_cred(rw->cred);
+	mntput(rw->mnt);
+	dput(rw->dent);
+	kfree(rw);
+}
+
+static void nm_tagalong_rehome_queue(struct nexus_mark *mark,
+	struct inode *inode, struct dentry *ev_dentry, struct vfsmount *ev_mnt,
+	port_id port, uint32_t token, const struct cred *cred,
+	struct mnt_idmap *idmap)
+{
+	struct vfsmount *mnt = ev_mnt ? ev_mnt : mark->mnt;
+	struct nm_rehome_work *rw;
+	struct dentry *dent;
+
+	if (!mnt || !cred || !idmap || !nm_dispatch_wq)
+		return;
+	dent = ev_dentry ? dget(ev_dentry) : d_find_alias(inode);
+	if (!dent)
+		return;
+	rw = kmalloc(sizeof(*rw), GFP_ATOMIC);
+	if (!rw) {
+		dput(dent);
+		return;
+	}
+	INIT_WORK(&rw->work, nm_rehome_work_fn);
+	rw->dent = dent;
+	rw->mnt = mntget(mnt);
+	rw->port = port;
+	rw->token = token;
+	rw->cred = get_cred(cred);
+	rw->idmap = mnt_idmap_get(idmap);
+	queue_work(nm_dispatch_wq, &rw->work);
+}
+
 static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 {
 	struct nexus_watch_fd req;
@@ -3399,157 +3655,25 @@ static int nexus_start_watching(struct nexus_watch_fd __user *exchange)
 	// watches still see every bit.
 	mark->fs_mark.mask |= flags_to_fsnotify_mask(req.flags);
 
-	/* Tag-along parent listener: for a non-dir file watched with
-	 * B_WATCH_NAME, also install a listener on the parent dir's mark to
-	 * get FS_MOVED_FROM/TO/FS_DELETE with cookie, name and dir. The
-	 * file's own FS_MOVE_SELF has none of them, so a complete
+	/* Tag-along parent listener: for a node (file or directory) watched
+	 * with B_WATCH_NAME, also install a listener on the parent dir's mark
+	 * to get FS_MOVED_FROM/TO/FS_DELETE with cookie, name and dir. The
+	 * node's own FS_MOVE_SELF has none of them, so a complete
 	 * B_ENTRY_MOVED is impossible without it.
 	 *
-	 * Skip if the same {port, token} already has a non-tagalong watch on
-	 * the parent dir (Tracker watching Desktop and a file there), which
+	 * Skipped if the same {port, token} already has a non-tagalong watch
+	 * on the parent dir (Tracker watching Desktop and a file there), which
 	 * already delivers B_ENTRY_MOVED. */
-	if (!mark->is_dir && (req.flags & B_WATCH_NAME)) {
-		struct dentry *fdent = file->f_path.dentry;
-		struct dentry *pdent = dget_parent(fdent);
-		struct inode *pinode = pdent ? d_inode(pdent) : NULL;
-
-		if (pinode && pinode != inode) {
-			struct nexus_mark *pmark = find_or_create_mark(
-				pinode,
-				FS_MOVED_FROM | FS_MOVED_TO | FS_DELETE
-				| FS_CREATE);
-			if (!IS_ERR(pmark)) {
-				struct nexus_listener *existing = NULL, *l;
-
-				/* A tag-along-only mark has no identity: no vref
-				 * and mount means no dir or node in events. */
-				if (!pmark->mnt) {
-					struct vfsmount *pmnt =
-						mntget(file->f_path.mnt);
-
-					spin_lock_irqsave(&pmark->lock, flags);
-					if (!pmark->mnt) {
-						pmark->mnt = pmnt;
-						pmnt = NULL;
-					}
-					spin_unlock_irqrestore(&pmark->lock,
-						flags);
-					if (pmnt)
-						mntput(pmnt);
-				}
-				if (pmark->vref_id < 0) {
-					struct path pp = {
-						.mnt = file->f_path.mnt,
-						.dentry = pdent };
-					int32_t pv = nexus_vref_create_from_path(
-						&pp, NM_CHILD_VREF_MODE);
-
-					spin_lock_irqsave(&pmark->lock, flags);
-					if (pmark->vref_id < 0 && pv >= 0) {
-						pmark->vref_id = pv;
-						pv = -1;
-					}
-					spin_unlock_irqrestore(&pmark->lock,
-						flags);
-					if (pv >= 0)
-						nexus_vref_drop_kernel_ref(pv);
-				}
-				struct nexus_listener *tagalong = NULL;
-				unsigned long pflags;
-
-				spin_lock_irqsave(&pmark->lock, pflags);
-				list_for_each_entry(l, &pmark->listeners, list) {
-					if (l->port != req.port
-					    || l->token != req.token)
-						continue;
-					if (!l->is_tagalong) {
-						/* Explicit parent watch covers us,
-						 * dedup to it. */
-						existing = l;
-						break;
-					}
-					if (l->tagalong_dev
-						== inode->i_sb->s_dev
-					    && l->tagalong_ino
-						== inode->i_ino) {
-						/* Same child already has a tagalong via this
-						 * port (duplicate watch_node call): reuse. */
-						existing = l;
-						break;
-					}
-				}
-				spin_unlock_irqrestore(&pmark->lock, pflags);
-
-				if (!existing) {
-					tagalong = kzalloc(sizeof(*tagalong),
-						GFP_KERNEL);
-				}
-				if (tagalong) {
-					tagalong->port = req.port;
-					tagalong->token = req.token;
-					tagalong->flags = B_WATCH_NAME;
-					tagalong->cred = get_current_cred();
-					tagalong->idmap =
-						mnt_idmap(file->f_path.mnt);
-					tagalong->is_tagalong = true;
-					tagalong->tagalong_dev =
-						inode->i_sb->s_dev;
-					tagalong->tagalong_ino = inode->i_ino;
-					spin_lock_irqsave(&pmark->lock, pflags);
-					list_add(&tagalong->list,
-						&pmark->listeners);
-					spin_unlock_irqrestore(&pmark->lock,
-						pflags);
-
-					/* Seed the child cache so a rename
-					 * over this file finds its vref. */
-					{
-						char cname[NAME_MAX + 1];
-
-						spin_lock(&fdent->d_lock);
-						strscpy(cname, fdent->d_name.name,
-							sizeof(cname));
-						spin_unlock(&fdent->d_lock);
-						nm_mark_get_or_mint_child_vref(pmark,
-							fdent, file->f_path.mnt,
-							inode, cname);
-					}
-
-					/* Suppress the degraded FS_MOVE_SELF emit on the
-					 * file's own mark for this listener, the tagalong
-					 * delivers a complete B_ENTRY_MOVED. */
-					spin_lock_irqsave(&mark->lock, flags);
-					listener->tagalong_armed = true;
-					spin_unlock_irqrestore(&mark->lock,
-						flags);
-
-					nm_dbg("tagalong: installed on parent "
-						"ino=%lu for child ino=%lu "
-						"port=%d token=%u\n",
-						(unsigned long)pinode->i_ino,
-						(unsigned long)inode->i_ino,
-						req.port, req.token);
-					/* Balance find_or_create_mark's inc. */
-					fsnotify_put_mark(&pmark->fs_mark);
-				} else if (existing) {
-					/* Dedup hit: an explicit parent watch already
-					 * covers this listener. Arm anyway, its MOVED_TO
-					 * delivers full info, so the degraded MOVE_SELF emit
-					 * is still suppressed. */
-					spin_lock_irqsave(&mark->lock, flags);
-					listener->tagalong_armed = true;
-					spin_unlock_irqrestore(&mark->lock,
-						flags);
-					fsnotify_put_mark(&pmark->fs_mark);
-				} else {
-					/* Allocation failure: drop the mark ref from
-					 * find_or_create. The file's MOVE_SELF emit stays
-					 * unsuppressed as a degraded fallback. */
-					fsnotify_put_mark(&pmark->fs_mark);
-				}
-			}
+	if (req.flags & B_WATCH_NAME) {
+		if (nm_tagalong_install(file->f_path.mnt, file->f_path.dentry,
+			inode, req.port, req.token, listener->cred,
+			listener->idmap) >= 0) {
+			/* Suppress the degraded FS_MOVE_SELF emit, the
+			 * tagalong delivers a complete B_ENTRY_MOVED. */
+			spin_lock_irqsave(&mark->lock, flags);
+			listener->tagalong_armed = true;
+			spin_unlock_irqrestore(&mark->lock, flags);
 		}
-		dput(pdent);
 	}
 
 #if NEXUS_NM_DEBUG
@@ -3630,35 +3754,10 @@ static int nexus_stop_watching(struct nexus_unwatch_fd __user *exchange)
 	/* If this watch had a tag-along on a parent dir's mark, remove it.
 	 * The parent is unknown, so scan marks for a tagalong with matching
 	 * child key, port and token. A watch installs at most one. */
-	if (found) {
-		struct fsnotify_mark *pfm;
-		list_for_each_entry(pfm, &nexus_fsn_group->marks_list, g_list) {
-			struct nexus_mark *pmark = get_nexus_mark(pfm);
-			struct nexus_listener *pl, *ptmp;
-			bool removed_here = false;
-			spin_lock_irqsave(&pmark->lock, flags);
-			list_for_each_entry_safe(pl, ptmp,
-				&pmark->listeners, list) {
-				if (pl->is_tagalong
-				    && pl->port == req.port
-				    && pl->token == req.token
-				    && pl->tagalong_dev == (dev_t)req.device
-				    && pl->tagalong_ino == (ino_t)req.node) {
-					list_del(&pl->list);
-					kfree(pl);
-					removed_here = true;
-					break;
-				}
-			}
-			if (removed_here && list_empty(&pmark->listeners)) {
-				tagalong_parent_to_destroy = pfm;
-				refcount_inc(&pfm->refcnt);
-			}
-			spin_unlock_irqrestore(&pmark->lock, flags);
-			if (removed_here)
-				break;
-		}
-	}
+	if (found)
+		nm_tagalong_remove_locked((dev_t)req.device, (ino_t)req.node,
+			req.port, req.token, 0,
+			&tagalong_parent_to_destroy);
 
 	mutex_unlock(&nexus_fsn_group->mark_mutex);
 
