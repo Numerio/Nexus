@@ -127,7 +127,7 @@ static bool nexus_area_file_valid(struct file *file, int fd, uint32_t kind,
 static long nexus_area_create(struct nexus_area_create __user *arg)
 {
 	struct nexus_area_create create;
-	struct nexus_area *area;
+	struct nexus_area *area = NULL;
 	struct file *file;
 	int id;
 
@@ -183,8 +183,16 @@ static long nexus_area_create(struct nexus_area_create __user *arg)
 	create.ret = B_OK;
 
 out_copy:
-	if (copy_to_user(arg, &create, sizeof(create)))
+	if (copy_to_user(arg, &create, sizeof(create))) {
+		/* The caller never learns the id: drop the area again. */
+		if (create.ret == B_OK) {
+			mutex_lock(&area_lock);
+			hash_del(&area->node);
+			mutex_unlock(&area_lock);
+			kref_put(&area->ref_count, nexus_area_destroy);
+		}
 		return -EFAULT;
+	}
 
 	return 0;
 }
