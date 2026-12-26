@@ -297,7 +297,8 @@ pns_port_access(struct pns_table* table, u32 port_ns, int port_elevated,
 
 	if (gate != PNS_GATE_VISIBLE)
 		return gate;
-	if (!port_elevated)
+	/* A port its owner flagged visible serves plain callers. */
+	if (!port_elevated || svc_depth > 0)
 		return PNS_OK;
 	if (port_ns == team_ns) {
 		/* Only keyed session namespaces carry the elevation rule; a

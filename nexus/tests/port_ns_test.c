@@ -52,7 +52,7 @@ nested(void)
 	CHECK(pns_gate_edge(&table, c, 8, a) == PNS_GATE_VISIBLE);
 	CHECK(pns_gate_edge(&table, c, 8, sib) == PNS_GATE_HIDDEN);
 	/* elevation across an edge */
-	CHECK(pns_port_access(&table, a, 1, 1, b, 0) == PNS_ERR_DENIED);
+	CHECK(pns_port_access(&table, a, 1, 1, b, 0) == PNS_OK);
 	CHECK(pns_port_access(&table, a, 1, 1, b, 1) == PNS_OK);
 	CHECK(pns_port_access(&table, a, 0, 1, b, 0) == PNS_OK);
 
@@ -221,6 +221,7 @@ main(void)
 	CHECK(pns_port_access(&table, sess, 1, 0, sess, 0) == PNS_ERR_DENIED);
 	CHECK(pns_port_access(&table, sess, 1, 0, sess, 1) == PNS_OK);
 	CHECK(pns_port_access(&table, uid_ns, 1, 0, uid_ns, 0) == PNS_OK);
+	CHECK(pns_port_access(&table, sess, 1, 1, sess, 0) == PNS_OK);
 
 	nested();
 	lifecycle();

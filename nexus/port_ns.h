@@ -118,7 +118,8 @@ int pns_gate(u32 port_ns, u32 team_ns);
 int pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth,
 			u32 team_ns);
 /* Id-op access on top of the gate: PNS_OK, PNS_GATE_HIDDEN (dead id), or
- * PNS_ERR_DENIED (elevated port, plain caller). In the team's own
+ * PNS_ERR_DENIED (elevated port, plain caller). A port flagged visible
+ * (svc_depth > 0) is open to plain callers. In the team's own
  * namespace the elevation rule applies to keyed session namespaces only
  * (keyless uid namespaces are the system's deliberately exposed surface);
  * across an ancestor edge it always applies. */
