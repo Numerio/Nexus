@@ -168,6 +168,8 @@ void nexus_unregister_team_exit(nexus_team_notify_fn fn);
 #define NEXUS_AREA_GET_INFO			_IOWR(NEXUS_AREA_MAGIC, 5, struct nexus_area_get_info)
 #define NEXUS_AREA_SET_PROTECTION	_IOWR(NEXUS_AREA_MAGIC, 7, struct nexus_area_set_protection)
 #define NEXUS_AREA_TRANSFER			_IOWR(NEXUS_AREA_MAGIC, 8, struct nexus_area_transfer)
+/* As NEXUS_PORT_SET_VISIBLE, for an area; only the owning team may set it. */
+#define NEXUS_AREA_SET_VISIBLE		_IOWR(NEXUS_AREA_MAGIC, 9, struct nexus_area_set_visible)
 
 /* Thread */
 
@@ -447,6 +449,13 @@ struct nexus_area_create {
 	uint32_t    kind;
 	/* out */
 	area_id     area;
+	int32_t     ret;
+};
+
+struct nexus_area_set_visible {
+	area_id     area;
+	uint32_t    depth;
+	/* out */
 	int32_t     ret;
 };
 

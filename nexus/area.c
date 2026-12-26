@@ -14,6 +14,7 @@
 #include "errors.h"
 #include "nexus.h"
 #include "nexus_private.h"
+#include "port_ns.h"
 
 #define DEV_NAME "nexus_area"
 
@@ -94,7 +95,8 @@ static struct nexus_area *find_area_by_name(const char *name, uint32_t ns)
 	int bkt;
 
 	hash_for_each(area_hashmap, bkt, area, node) {
-		if (!nexus_ns_object_visible(ns, area->ns_id))
+		if (!nexus_ns_object_visible(ns, area->ns_id,
+			area->svc_depth))
 			continue;
 		if (strncmp(area->name, name, B_OS_NAME_LENGTH) == 0)
 			return area;
@@ -220,7 +222,8 @@ static long nexus_area_clone(struct nexus_area_clone __user *arg)
 	mutex_lock(&area_lock);
 
 	source = find_area_by_id(clone.source);
-	if (!source || !nexus_ns_object_visible(ns, source->ns_id)) {
+	if (!source || !nexus_ns_object_visible(ns, source->ns_id,
+			source->svc_depth)) {
 		mutex_unlock(&area_lock);
 		clone.ret = B_BAD_VALUE;
 		goto out_copy;
@@ -376,7 +379,8 @@ static long nexus_area_get_info(struct nexus_area_get_info __user *arg)
 	mutex_lock(&area_lock);
 
 	area = find_area_by_id(info.area);
-	if (!area || !nexus_ns_object_visible(ns, area->ns_id)) {
+	if (!area || !nexus_ns_object_visible(ns, area->ns_id,
+			area->svc_depth)) {
 		info.ret = B_BAD_VALUE;
 	} else {
 		strscpy(info.name, area->name, B_OS_NAME_LENGTH);
@@ -418,7 +422,8 @@ static long nexus_area_transfer(struct nexus_area_transfer __user *arg)
 	mutex_lock(&area_lock);
 
 	source = find_area_by_id(tr.area);
-	if (!source || !nexus_ns_object_visible(ns, source->ns_id)) {
+	if (!source || !nexus_ns_object_visible(ns, source->ns_id,
+			source->svc_depth)) {
 		mutex_unlock(&area_lock);
 		tr.ret = B_BAD_VALUE;
 		goto out_copy;
@@ -505,7 +510,8 @@ static long nexus_area_set_protection(struct nexus_area_set_protection __user *a
 	mutex_lock(&area_lock);
 
 	area = find_area_by_id(prot.area);
-	if (!area || !nexus_ns_object_visible(ns, area->ns_id)) {
+	if (!area || !nexus_ns_object_visible(ns, area->ns_id,
+			area->svc_depth)) {
 		prot.ret = B_BAD_VALUE;
 	} else if (area->team != current->tgid) {
 		prot.ret = B_NOT_ALLOWED;
@@ -517,6 +523,39 @@ static long nexus_area_set_protection(struct nexus_area_set_protection __user *a
 	mutex_unlock(&area_lock);
 
 	if (copy_to_user(arg, &prot, sizeof(prot)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long nexus_area_set_visible(struct nexus_area_set_visible __user *arg)
+{
+	struct nexus_area_set_visible vis;
+	struct nexus_area *area;
+	uint32_t ns;
+
+	if (copy_from_user(&vis, arg, sizeof(vis)))
+		return -EFAULT;
+
+	ns = nexus_team_ns_of_tgid(current->tgid);
+	mutex_lock(&area_lock);
+
+	area = find_area_by_id(vis.area);
+	if (!area || !nexus_ns_object_visible(ns, area->ns_id,
+			area->svc_depth)) {
+		vis.ret = B_BAD_VALUE;
+	} else if (area->team != current->tgid) {
+		vis.ret = B_NOT_ALLOWED;
+	} else if (vis.depth > PNS_MAX_DEPTH) {
+		vis.ret = B_BAD_VALUE;
+	} else {
+		area->svc_depth = vis.depth;
+		vis.ret = B_OK;
+	}
+
+	mutex_unlock(&area_lock);
+
+	if (copy_to_user(arg, &vis, sizeof(vis)))
 		return -EFAULT;
 
 	return 0;
@@ -542,6 +581,9 @@ static long area_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return nexus_area_transfer((struct nexus_area_transfer __user *)arg);
 		case NEXUS_AREA_SET_PROTECTION:
 			return nexus_area_set_protection((struct nexus_area_set_protection __user *)arg);
+		case NEXUS_AREA_SET_VISIBLE:
+			return nexus_area_set_visible(
+				(struct nexus_area_set_visible __user *)arg);
 		default:
 			return -EINVAL;
 	}

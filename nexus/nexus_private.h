@@ -256,8 +256,10 @@ struct nexus_area {
 	int32_t		            protection;
 	pid_t					team;
 	uint32_t				kind;
-	/* Namespace of the creating team; ids resolve only inside it. */
+	/* Namespace of the creating team; ids resolve inside it and in
+	 * descendants up to svc_depth edges below. */
 	uint32_t				ns_id;
+	uint32_t				svc_depth;
 
 	struct kref				ref_count;
 	struct hlist_node		node;
@@ -323,7 +325,7 @@ void					nexus_port_ns_attach_team(struct nexus_team *team,
 bool					nexus_port_ns_enforced(void);
 uint32_t				nexus_team_ns_of_tgid(pid_t tgid);
 bool					nexus_ns_object_visible(uint32_t team_ns,
-							uint32_t obj_ns);
+							uint32_t obj_ns, uint32_t svc_depth);
 long					nexus_ns_create(struct nexus_team *team, unsigned long arg);
 long					nexus_ns_team_info2(struct nexus_team *caller,
 							unsigned long arg);

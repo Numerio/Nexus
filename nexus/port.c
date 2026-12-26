@@ -453,9 +453,9 @@ u32 nexus_team_ns_of_tgid(pid_t tgid)
 }
 EXPORT_SYMBOL(nexus_team_ns_of_tgid);
 
-bool nexus_ns_object_visible(u32 team_ns, u32 obj_ns)
+bool nexus_ns_object_visible(u32 team_ns, u32 obj_ns, u32 svc_depth)
 {
-	return nexus_ns_visible(team_ns, false, obj_ns, false, 0);
+	return nexus_ns_visible(team_ns, false, obj_ns, false, svc_depth);
 }
 EXPORT_SYMBOL(nexus_ns_object_visible);
 
