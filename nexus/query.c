@@ -1645,6 +1645,21 @@ static void q_send_live(struct query_ctx *ctx, u32 opcode,
 		msg.size, caps, 2);
 }
 
+/* Tell the client its results are stale and it must re-run the query. */
+static void q_send_invalidated(struct query_ctx *ctx)
+{
+	char buf[KMSG_BUFFER_SIZE];
+	struct kmsg_builder msg;
+
+	if (!ctx->is_live || ctx->port < 0)
+		return;
+	kmsg_init(&msg, buf, sizeof(buf), NX_B_QUERY_UPDATE);
+	kmsg_add_int32(&msg, "opcode", (int32_t)B_QUERY_INVALIDATED);
+	kmsg_finalize(&msg, ctx->port, (uint32_t)ctx->token);
+	nexus_write_port_with_caps(ctx->port, NX_B_QUERY_UPDATE, msg.buffer,
+		msg.size, NULL, 0);
+}
+
 /* Live-query registry: one entry per open live query. The mutex (not a
  * spinlock) guards the table only; sends may sleep. */
 /* Membership set: inodes currently in the result, keyed by ino. Touched
@@ -1956,8 +1971,10 @@ static void q_live_subwalk(struct q_live *ql, struct dentry *dir, bool moved)
 	ctx->walk_budget = Q_RECHECK_BUDGET;
 	ret = q_walk_tree(ctx, dir);
 	ctx->walk_hit = NULL;
-	if (ret == -E2BIG)
+	if (ret == -E2BIG) {
 		pr_warn_ratelimited("nexus: live query sub-walk over budget, re-run the query\n");
+		q_send_invalidated(ctx);
+	}
 }
 
 void nexus_query_process_event(struct nexus_query_event *ev)
