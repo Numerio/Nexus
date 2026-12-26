@@ -184,7 +184,8 @@ int  idxo_key_from_string(u32 type, const char *s, u32 s_len,
 int  idxo_key_compare(u32 type, const u8 *a, u32 a_len,
 		      const u8 *b, u32 b_len);
 
-/* Literal prefix of a glob pattern (bytes before the first '*' or '?').
+/* Literal prefix of a glob pattern (bytes before the first wildcard,
+ * bracket or escape).
  * Returns its length, or s_len with *has_glob = 0 when there is none. */
 u32  idxo_glob_prefix(const char *s, u32 s_len, int *has_glob);
 

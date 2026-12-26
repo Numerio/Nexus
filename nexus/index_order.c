@@ -467,7 +467,7 @@ u32 idxo_glob_prefix(const char *s, u32 s_len, int *has_glob)
 	u32 i;
 
 	for (i = 0; i < s_len; i++) {
-		if (s[i] == '*' || s[i] == '?') {
+		if (s[i] == '*' || s[i] == '?' || s[i] == '[' || s[i] == '\\') {
 			if (has_glob)
 				*has_glob = 1;
 			return i;
