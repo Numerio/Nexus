@@ -26,7 +26,7 @@ long nexus_index_ioctl_stat(unsigned long arg);
 int nexus_index_content_update(struct inode *inode, const char *index_name,
 			       u64 node_ino, u64 parent_ino,
 			       const void *value, size_t value_len,
-			       u32 value_type);
+			       u32 value_type, bool keep_parent);
 int nexus_index_content_remove(struct inode *volume_root, const char *index_name,
 			       u64 node_ino);
 u64 nexus_index_content_size(struct inode *volume_root, const char *index_name);

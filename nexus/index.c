@@ -1679,10 +1679,29 @@ struct idx_enum_scratch {
 
 /* Tree apply core. Caller holds lk->rwsem for write and has validated the
  * key. Buckets land in the ino map only. */
+struct idx_parent_find {
+	u64	node_ino;
+	u64	parent_ino;
+};
+
+static int idx_parent_find_emit(const u8 *key, u32 key_len, u64 node_ino,
+				u64 parent_ino, void *ctx)
+{
+	struct idx_parent_find *pf = ctx;
+
+	(void)key;
+	(void)key_len;
+	if (node_ino != pf->node_ino)
+		return 0;
+	pf->parent_ino = parent_ino;
+	return 1;
+}
+
 static int idx_apply_put_locked_body(struct idx_content_lock *lk, u32 idx_type,
 				const u8 *key, u32 key_len,
 				u64 node_ino, u64 parent_ino,
-				u8 sb, u8 mb, bool buckets, struct idx_tree_scratch *s)
+				u8 sb, u8 mb, bool buckets, bool keep_parent,
+				struct idx_tree_scratch *s)
 {
 	struct file *dataf = NULL;
 	int ret;
@@ -1706,6 +1725,17 @@ static int idx_apply_put_locked_body(struct idx_content_lock *lk, u32 idx_type,
 		bool same_key = ent && ent->klen == key_len
 			&& memcmp(ent->key, key, key_len) == 0;
 
+		/* A hard-linked node stays under the parent it was indexed
+		 * with; only a move changes it. */
+		if (keep_parent && ent) {
+			struct idx_parent_find pf = { node_ino, 0 };
+
+			idxo_lookup_exact(&s->tree, ent->key, ent->klen,
+					  idx_parent_find_emit, &pf);
+			if (pf.parent_ino)
+				parent_ino = pf.parent_ino;
+		}
+
 		if (ent && !same_key) {
 			idxo_remove(&s->tree, ent->key, ent->klen, node_ino);
 			idx_map_del(lk, node_ino);
@@ -1728,14 +1758,15 @@ out:
 static int idx_apply_put_locked(struct idx_content_lock *lk, u32 idx_type,
 				const u8 *key, u32 key_len,
 				u64 node_ino, u64 parent_ino,
-				u8 sb, u8 mb, bool buckets)
+				u8 sb, u8 mb, bool buckets, bool keep_parent)
 {
 	struct idx_tree_scratch *s = kzalloc(sizeof(*s), GFP_KERNEL);
 	int ret;
 
 	if (!s)
 		return -ENOMEM;
-	ret = idx_apply_put_locked_body(lk, idx_type, key, key_len, node_ino, parent_ino, sb, mb, buckets, s);
+	ret = idx_apply_put_locked_body(lk, idx_type, key, key_len, node_ino,
+					parent_ino, sb, mb, buckets, keep_parent, s);
 	kfree(s);
 	return ret;
 }
@@ -1809,7 +1840,8 @@ static int idx_replay_put(void *ctx, u64 node_ino, u64 parent_ino,
 	if (!ret)
 		ret = idx_apply_put_locked(rc->lk, rc->idx_type, key, key_len,
 					   node_ino, parent_ino, sb, mb,
-					   rec_flags & IDX_REC_F_BUCKETS);
+					   rec_flags & IDX_REC_F_BUCKETS,
+					   rec_flags & IDX_REC_F_KEEP_PARENT);
 	kfree(key);
 	return ret;
 }
@@ -2350,7 +2382,7 @@ static void idx_names_free(struct list_head *names)
  * remove_gone: drop the record when the attribute is absent. */
 static int idx_q_reput(struct inode *root, struct dentry *d,
 		       struct inode *inode, u64 parent, const char *name,
-		       bool remove_gone)
+		       bool remove_gone, bool keep_parent)
 {
 	char xn[XATTR_NAME_MAX + 1];
 	ssize_t sz, got;
@@ -2379,7 +2411,7 @@ static int idx_q_reput(struct inode *root, struct dentry *d,
 		memcpy(&type, buf, sizeof(type));
 		ret = nexus_index_content_update(inode, name, inode->i_ino,
 				parent, buf + 4, (size_t)got - 4,
-				le32_to_cpu(type));
+				le32_to_cpu(type), keep_parent);
 		if (ret == -EINVAL || ret == -EOPNOTSUPP)
 			ret = 0;
 	} else if (got == -ENODATA && remove_gone) {
@@ -2433,7 +2465,8 @@ static int idx_q_apply(struct inode *root, struct idx_qitem *it,
 	}
 
 	if (it->op == NEXUS_IDX_EV_XATTR) {
-		ret = idx_q_reput(root, d, it->inode, parent, it->name, true);
+		ret = idx_q_reput(root, d, it->inode, parent, it->name, true,
+				  true);
 	} else {
 		if (!*have_names) {
 			ret = idx_list_names(root, names);
@@ -2443,7 +2476,7 @@ static int idx_q_apply(struct inode *root, struct idx_qitem *it,
 		}
 		list_for_each_entry(n, names, list) {
 			e = idx_q_reput(root, d, it->inode, parent, n->name,
-					false);
+					false, false);
 			if (e)
 				ret = e;
 		}
@@ -2515,7 +2548,7 @@ static void idx_q_work_fn(struct work_struct *work)
 static int __nexus_index_content_update(struct inode *inode, const char *index_name,
 			       u64 node_ino, u64 parent_ino,
 			       const void *value, size_t value_len,
-			       u32 value_type)
+			       u32 value_type, bool keep_parent)
 {
 	char uuid[UUID_STR_LEN];
 	char marker_path[IDX_PATH_MAX];
@@ -2592,7 +2625,9 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 	/* Journal first, then apply. A failed append is not fatal. */
 	{
 		int jret = idx_jnl_append(data_path, IDX_JNL_OP_PUT,
-					   IDX_REC_F_BUCKETS, node_ino,
+					   IDX_REC_F_BUCKETS | (keep_parent
+						? IDX_REC_F_KEEP_PARENT : 0),
+					   node_ino,
 					   parent_ino, value, (u32)value_len,
 					   sb, mb);
 
@@ -2602,7 +2637,7 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 	}
 
 	ret = idx_apply_put_locked(lk, idx_type, key, key_len, node_ino,
-				   parent_ino, sb, mb, true);
+				   parent_ino, sb, mb, true, keep_parent);
 	if (ret)
 		goto out_unlock;
 
@@ -2747,7 +2782,7 @@ static int __nexus_index_tree_apply_put(struct inode *inode, const char *index_n
 	down_write(&lk->rwsem);
 	ret = idx_apply_put_locked(lk, idx_type, key, key_len, node_ino,
 				   parent_ino, size_bucket, mtime_bucket,
-				   rec_flags & IDX_REC_F_BUCKETS);
+				   rec_flags & IDX_REC_F_BUCKETS, false);
 	up_write(&lk->rwsem);
 	idx_content_lock_put(lk);
 out:
@@ -3467,7 +3502,7 @@ static int idx_visible_adopt(struct inode *inode, const char *index_name)
 int nexus_index_content_update(struct inode *inode, const char *index_name,
 			       u64 node_ino, u64 parent_ino,
 			       const void *value, size_t value_len,
-			       u32 value_type)
+			       u32 value_type, bool keep_parent)
 {
 	const struct cred *old;
 	struct cred *c;
@@ -3482,7 +3517,7 @@ int nexus_index_content_update(struct inode *inode, const char *index_name,
 		return -ENOMEM;
 	ret = __nexus_index_content_update(inode, index_name, node_ino,
 					   parent_ino, value, value_len,
-					   value_type);
+					   value_type, keep_parent);
 	idx_store_creds_put(c, old);
 	return ret;
 }

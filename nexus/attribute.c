@@ -572,7 +572,7 @@ long nexus_attr_ioctl_write(unsigned long arg)
 				inode->i_ino, parent_ino,
 				new_payload + 4,
 				new_payload_len > 4 ? new_payload_len - 4 : 0,
-				req.type);
+				req.type, true);
 		}
 
 		ret = (int)req.buf_len;

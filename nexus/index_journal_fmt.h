@@ -46,6 +46,8 @@ typedef __u64 __le64;
 
 #define IDX_REC_HDR         24
 #define IDX_REC_F_BUCKETS   0x00000001u
+/* Journal only: an existing membership keeps its stored parent. */
+#define IDX_REC_F_KEEP_PARENT 0x00000002u
 #define IDX_REC_BUCKET_BYTES 2
 #define IDX_VALUE_MAX       1024
 
