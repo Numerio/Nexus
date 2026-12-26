@@ -9,6 +9,7 @@
 #include <linux/types.h>
 
 struct inode;
+struct dentry;
 struct super_block;
 
 int  nexus_index_init(void);
@@ -51,6 +52,7 @@ enum {
 	NEXUS_IDX_EV_MOVE,	/* moved or renamed; parent_ino is the new one */
 	NEXUS_IDX_EV_XATTR,	/* xattr_name written or removed */
 };
+bool nexus_index_dentry_in_store(struct dentry *d);
 void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
 		       const char *xattr_name);
 

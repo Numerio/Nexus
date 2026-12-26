@@ -1908,6 +1908,7 @@ static int idx_vol_check(struct inode *inode)
 }
 
 static bool idx_vol_state_dirty(struct super_block *sb);
+static void idx_store_root_resolve(void);
 static void idx_vq_add(struct super_block *sb);
 static void idx_vq_remove(struct super_block *sb);
 
@@ -1949,6 +1950,8 @@ static int idx_vol_register(struct inode *inode)
 		return idx_vol_check(inode);
 	}
 	spin_unlock(&idx_vols_lock);
+	if (idx_store_ctx_ok())
+		idx_store_root_resolve();
 	idx_vq_add(sb);
 	if (!nexus_nm_sb_watch_get(sb)) {
 		idx_vq_remove(sb);
@@ -2116,6 +2119,31 @@ static void idx_vq_remove(struct super_block *sb)
 	list_del(&q->list);
 	spin_unlock_irqrestore(&idx_vq_lock, flags);
 	kfree(q);
+}
+
+/* The store's own directory, resolved once from init's view: changes
+ * inside it are the engine's own churn, not foreign ones. */
+static struct dentry *idx_store_root;
+
+static void idx_store_root_resolve(void)
+{
+	struct path p;
+
+	if (READ_ONCE(idx_store_root))
+		return;
+	if (kern_path(INDEXES_ROOT, LOOKUP_DIRECTORY, &p))
+		return;
+	if (cmpxchg(&idx_store_root, NULL, p.dentry))
+		dput(p.dentry);
+	mntput(p.mnt);
+}
+
+/* True when the entry's parent directory lies inside the store. */
+bool nexus_index_dentry_in_store(struct dentry *d)
+{
+	struct dentry *root = READ_ONCE(idx_store_root);
+
+	return root && d && is_subdir(READ_ONCE(d->d_parent), root);
 }
 
 /* Atomic context. */
@@ -2415,6 +2443,7 @@ static void idx_q_drain(struct super_block *sb, struct list_head *batch)
 
 static void idx_q_work_fn(struct work_struct *work)
 {
+	idx_store_root_resolve();
 	for (;;) {
 		struct idx_vq *q, *found = NULL;
 		LIST_HEAD(batch);
@@ -3540,6 +3569,10 @@ void nexus_index_exit(void)
 	cancel_work_sync(&idx_dirty_work);
 	cancel_work_sync(&idx_q_work);
 	idx_q_free_items(&idx_q_trash);
+	if (idx_store_root) {
+		dput(idx_store_root);
+		idx_store_root = NULL;
+	}
 	for (;;) {
 		struct idx_kick *k = list_first_entry_or_null(&idx_kicks,
 						struct idx_kick, list);

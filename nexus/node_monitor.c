@@ -1649,15 +1649,6 @@ static u32 nm_query_opcode(u32 mask, const char *xattr_name)
 	return 0;
 }
 
-static bool nm_is_store_sidecar(const char *name)
-{
-	size_t len = strlen(name);
-
-	return (len > 5 && !strcmp(name + len - 5, ".data"))
-		|| (len > 4 && !strcmp(name + len - 4, ".jnl"))
-		|| (len > 6 && !strcmp(name + len - 6, ".dirty"));
-}
-
 /* Atomic context: reference and enqueue only. */
 static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
 	const void *data, int data_type, struct inode *dir,
@@ -1687,9 +1678,9 @@ static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
 	if (file_name)
 		name = file_name->name;
 
-	/* The store's own sidecar churn is not a foreign change. */
+	/* The store's own churn is not a foreign change. */
 	if (mask & (FS_DELETE | FS_MOVED_TO)) {
-		if (!nm_is_store_sidecar(name)) {
+		if (!nexus_index_dentry_in_store(ev_dentry)) {
 			if (mask & FS_MOVED_TO)
 				nexus_index_event(inode, NEXUS_IDX_EV_MOVE,
 						  dir ? dir->i_ino : 0, NULL);
