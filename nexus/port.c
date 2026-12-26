@@ -215,10 +215,10 @@ bool nexus_port_ns_enforced(void)
 }
 
 /* Stamp a new team's cred and place it from the fork-time stash
- * (team->fork_*): in the parent's namespace whatever its kind, else in its
- * uid namespace under ns_enforce, else in none. Elevation is the uid 0
- * rule clamped to the parent's flag when there was a parent team. Called
- * under nexus_main_lock. */
+ * (team->fork_*): in the parent's keyed namespace, else in its own uid's
+ * namespace under ns_enforce (a uid change leaves the parent's), else in
+ * the parent's. Elevation is the uid 0 rule clamped to the parent's flag
+ * when there was a parent team. Called under nexus_main_lock. */
 void nexus_port_ns_attach_team(struct nexus_team *team,
 	const struct cred *cred)
 {
@@ -233,10 +233,13 @@ void nexus_port_ns_attach_team(struct nexus_team *team,
 
 	spin_lock_irqsave(&nexus_pns_lock, flags);
 	nexus_pns_init_locked();
-	if (team->fork_ns != 0)
+	if (team->fork_ns != 0
+		&& pns_is_keyed(&nexus_pns_table, team->fork_ns))
 		ns_id = team->fork_ns;
 	else if (nexus_ns_enforce)
 		pns_uid_ns(&nexus_pns_table, uid, &ns_id);
+	else
+		ns_id = team->fork_ns;
 	WRITE_ONCE(team->ns_id, ns_id);
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 }
