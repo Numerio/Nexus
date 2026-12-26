@@ -1709,17 +1709,21 @@ static int idx_replay_put(void *ctx, u64 node_ino, u64 parent_ino,
 			  u8 sb, u8 mb)
 {
 	struct idx_replay_ctx *rc = ctx;
-	u8 key[IDXO_KEY_MAX];
+	u8 *key;
 	u32 key_len = 0;
 	int ret;
 
+	key = kmalloc(IDXO_KEY_MAX, GFP_KERNEL);
+	if (!key)
+		return -ENOMEM;
 	ret = idxo_key_from_value(rc->idx_type, value, value_len,
 				  key, &key_len);
-	if (ret)
-		return ret;
-	return idx_apply_put_locked(rc->lk, rc->idx_type, key, key_len,
-				    node_ino, parent_ino, sb, mb,
-				    rec_flags & IDX_REC_F_BUCKETS);
+	if (!ret)
+		ret = idx_apply_put_locked(rc->lk, rc->idx_type, key, key_len,
+					   node_ino, parent_ino, sb, mb,
+					   rec_flags & IDX_REC_F_BUCKETS);
+	kfree(key);
+	return ret;
 }
 
 static int idx_replay_remove(void *ctx, u64 node_ino)
@@ -1769,7 +1773,7 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 	char marker_path[IDX_PATH_MAX];
 	char data_path[IDX_PATH_MAX];
 	struct idx_content_lock *lk = NULL;
-	u8 key[IDXO_KEY_MAX];
+	u8 *key;
 	u32 key_len = 0;
 	u32 idx_type = IDXO_TYPE_STRING;
 	u8 sb = 0, mb = 0;
@@ -1806,19 +1810,24 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 	if (!idx_type_compatible(idx_type, value_type))
 		return -EINVAL;
 
+	key = kmalloc(IDXO_KEY_MAX, GFP_KERNEL);
+	if (!key)
+		return -ENOMEM;
 	ret = idxo_key_from_value(idx_type, value, (u32)value_len,
 				  key, &key_len);
 	if (ret)
-		return ret;
+		goto out_free;
 
 	ret = idx_build_data_path(uuid, index_name, data_path,
 				  sizeof(data_path));
 	if (ret)
-		return ret;
+		goto out_free;
 
 	lk = idx_content_lock_get(data_path);
-	if (!lk)
-		return -ENOMEM;
+	if (!lk) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
 
 	down_write(&lk->rwsem);
 
@@ -1851,6 +1860,8 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 out_unlock:
 	up_write(&lk->rwsem);
 	idx_content_lock_put(lk);
+out_free:
+	kfree(key);
 	return ret;
 }
 
@@ -1928,7 +1939,7 @@ static int __nexus_index_tree_apply_put(struct inode *inode, const char *index_n
 	char data_path[IDX_PATH_MAX];
 	struct idx_content_lock *lk;
 	u32 idx_type = IDXO_TYPE_STRING;
-	u8 key[IDXO_KEY_MAX];
+	u8 *key;
 	u32 key_len = 0;
 	int ret;
 
@@ -1957,18 +1968,23 @@ static int __nexus_index_tree_apply_put(struct inode *inode, const char *index_n
 	if (ret)
 		return ret;
 
+	key = kmalloc(IDXO_KEY_MAX, GFP_KERNEL);
+	if (!key)
+		return -ENOMEM;
 	ret = idxo_key_from_value(idx_type, value, value_len, key, &key_len);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = idx_build_data_path(uuid, index_name, data_path,
 				  sizeof(data_path));
 	if (ret)
-		return ret;
+		goto out;
 
 	lk = idx_content_lock_get(data_path);
-	if (!lk)
-		return -ENOMEM;
+	if (!lk) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	down_write(&lk->rwsem);
 	ret = idx_apply_put_locked(lk, idx_type, key, key_len, node_ino,
@@ -1976,6 +1992,8 @@ static int __nexus_index_tree_apply_put(struct inode *inode, const char *index_n
 				   rec_flags & IDX_REC_F_BUCKETS);
 	up_write(&lk->rwsem);
 	idx_content_lock_put(lk);
+out:
+	kfree(key);
 	return ret;
 }
 
