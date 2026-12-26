@@ -83,4 +83,10 @@ static inline int nexus_vfs_create(struct inode *dir, struct dentry *dentry,
 #define FD_FILE(f) ((f).file)
 #endif
 
+/* The alias list is reached through for_each_alias() from 7.3 on. */
+#ifndef for_each_alias
+#define for_each_alias(dentry, inode) \
+	hlist_for_each_entry(dentry, &(inode)->i_dentry, d_u.d_alias)
+#endif
+
 #endif /* _NEXUS_VFS_COMPAT_H */

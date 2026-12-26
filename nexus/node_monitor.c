@@ -1060,6 +1060,30 @@ static int32_t nm_mark_lookup_child_vref(struct nexus_mark *mark,
 /* Pin the child's live path (dentry + vfsmount). The dentry is d_move'd in
  * place on rename, so the vref resolves across moves. Sleepable, takes
  * fd_map_lock. */
+/* The cached alias of @inode that is entry @name of directory @dir_ino, or
+ * NULL. Another hard link's alias must not stand in for it. */
+static struct dentry *nm_alias_in_dir(struct inode *inode, ino_t dir_ino,
+	const char *name)
+{
+	struct dentry *d, *found = NULL;
+
+	spin_lock(&inode->i_lock);
+	for_each_alias(d, inode) {
+		spin_lock(&d->d_lock);
+		if (!d_unhashed(d) && d->d_parent != d
+		    && d_inode(d->d_parent)
+		    && d_inode(d->d_parent)->i_ino == dir_ino
+		    && (!name || !strcmp((const char *)d->d_name.name, name))) {
+			found = dget_dlock(d);
+			spin_unlock(&d->d_lock);
+			break;
+		}
+		spin_unlock(&d->d_lock);
+	}
+	spin_unlock(&inode->i_lock);
+	return found;
+}
+
 static int32_t nm_child_vref_mint(struct nexus_mark *mark,
 	struct dentry *ev_dentry, struct vfsmount *ev_mnt,
 	struct inode *inode, const char *name)
@@ -1073,7 +1097,7 @@ static int32_t nm_child_vref_mint(struct nexus_mark *mark,
 		return -1;
 
 	if (!ev_dentry && inode && inode->i_sb->s_dev == mark->device) {
-		alias = d_find_alias(inode);
+		alias = nm_alias_in_dir(inode, mark->inode, name);
 		ev_dentry = alias;
 	}
 
