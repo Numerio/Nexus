@@ -111,6 +111,8 @@ struct nexus_team {
 	 * a parent that exits or moves in between changes nothing. Guarded
 	 * by nexus_main_lock. */
 	uint32_t				fork_ns;
+	/* Created a keyed namespace it holds until exit. */
+	bool					ns_created;
 	bool					fork_elevated;
 	bool					fork_has_parent;
 

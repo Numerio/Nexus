@@ -25,7 +25,8 @@
  * a keyed namespace was created from (creator_ns) sees it and, walking
  * up through keyed ancestors, every namespace below its own. A namespace is joined only
  * from its own namespace or its direct parent. A keyed namespace is freed
- * when its last team leaves and it has no child namespaces.
+ * when its creator team is gone, its last team leaves and it has no child
+ * namespaces.
  */
 
 #ifndef _NEXUS_PORT_NS_H
@@ -64,6 +65,7 @@ struct pns_namespace {
 	u32	parent;		/* 0 = root */
 	u32	depth;		/* 1 = child of the root */
 	u32	creator_ns;	/* namespace of the creating team */
+	u32	creator_team;	/* creating team id, 0 once it is gone */
 	u32	teams;		/* teams currently placed here */
 	u32	children;	/* live child namespaces */
 	u32	gen;		/* bumped each time the slot is freed */
@@ -98,6 +100,9 @@ int pns_create_session(struct pns_table* table, u32 uid, u64 key,
 void pns_team_attach(struct pns_table* table, u32 id);
 void pns_team_detach(struct pns_table* table, u32 id);
 void pns_team_move(struct pns_table* table, u32 from, u32 to);
+/* The creating team holds its keyed namespace until it exits. */
+void pns_set_creator_team(struct pns_table* table, u32 id, u32 team);
+void pns_creator_exit(struct pns_table* table, u32 team);
 /* caller_ns is the joining team's current namespace: only that one or a
  * direct child may be joined. */
 int pns_join(struct pns_table* table, u32 id, u64 key, u32 uid,

@@ -173,6 +173,25 @@ creator(void)
 }
 
 
+static void
+creator_hold(void)
+{
+	u32 s, again;
+
+	pns_table_init(&table);
+	CHECK(pns_create_session(&table, 0, 7, 0, 0, &s) == PNS_OK);
+	pns_set_creator_team(&table, s, 42);
+	pns_team_attach(&table, s);
+	pns_team_detach(&table, s);
+	CHECK(pns_is_keyed(&table, s));
+	CHECK(pns_join(&table, s, 7, 0, 0) == PNS_OK);
+	pns_creator_exit(&table, 42);
+	CHECK(!pns_is_keyed(&table, s));
+	CHECK(pns_create_session(&table, 0, 8, 0, 0, &again) == PNS_OK);
+	CHECK(again != s);
+}
+
+
 int
 main(void)
 {
@@ -206,6 +225,7 @@ main(void)
 	nested();
 	lifecycle();
 	creator();
+	creator_hold();
 
 	printf(failures ? "port_ns: %d failures\n" : "port_ns: ok\n", failures);
 	return failures != 0;

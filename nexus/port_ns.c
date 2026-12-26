@@ -81,6 +81,7 @@ pns_alloc_slot(struct pns_table* table, u32 uid, u64 key, u32 parent,
 	i = first_free;
 	table->slots[i].id = (table->slots[i].gen << PNS_SLOT_BITS) | (i + 1);
 	table->slots[i].creator_ns = creator_ns;
+	table->slots[i].creator_team = 0;
 	table->slots[i].teams = 0;
 	table->slots[i].children = 0;
 	table->slots[i].owner_uid = uid;
@@ -130,6 +131,24 @@ pns_team_attach(struct pns_table* table, u32 id)
 }
 
 
+/* Free an unheld keyed namespace, then any parent this empties. */
+static void
+pns_try_free(struct pns_table* table, struct pns_namespace* ns)
+{
+	while (ns != NULL && ns->key != 0 && ns->teams == 0
+			&& ns->children == 0 && ns->creator_team == 0) {
+		u32 parent = ns->parent;
+
+		ns->id = 0;
+		ns->key = 0;
+		ns->gen++;
+		ns = pns_lookup(table, parent);
+		if (ns != NULL && ns->children > 0)
+			ns->children--;
+	}
+}
+
+
 void
 pns_team_detach(struct pns_table* table, u32 id)
 {
@@ -139,18 +158,34 @@ pns_team_detach(struct pns_table* table, u32 id)
 		return;
 	if (ns->teams > 0)
 		ns->teams--;
+	pns_try_free(table, ns);
+}
 
-	/* Free empty keyed namespaces, then any parent this empties. */
-	while (ns != NULL && ns->key != 0 && ns->teams == 0
-			&& ns->children == 0) {
-		u32 parent = ns->parent;
 
-		ns->id = 0;
-		ns->key = 0;
-		ns->gen++;
-		ns = pns_lookup(table, parent);
-		if (ns != NULL && ns->children > 0)
-			ns->children--;
+void
+pns_set_creator_team(struct pns_table* table, u32 id, u32 team)
+{
+	struct pns_namespace* ns = pns_lookup(table, id);
+
+	if (ns != NULL)
+		ns->creator_team = team;
+}
+
+
+void
+pns_creator_exit(struct pns_table* table, u32 team)
+{
+	u32 i;
+
+	if (team == 0)
+		return;
+	for (i = 0; i < PNS_MAX_NAMESPACES; i++) {
+		struct pns_namespace* ns = &table->slots[i];
+
+		if (ns->id != 0 && ns->creator_team == team) {
+			ns->creator_team = 0;
+			pns_try_free(table, ns);
+		}
 	}
 }
 
