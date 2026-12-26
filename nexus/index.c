@@ -1986,15 +1986,12 @@ static void idx_vol_set_pending(struct super_block *sb)
 
 static void idx_rebuild_volume(struct inode *vol, const struct path *root);
 
-static void idx_vol_path_hint(struct file *f)
+/* Queue the rebuild a volume is waiting for, from the volume's own path. */
+static void idx_vol_path_take(struct super_block *sb, const struct path *vp)
 {
-	struct super_block *sb = f->f_path.mnt->mnt_sb;
-	struct path vp;
 	struct idx_vol *v;
 	bool take = false;
 
-	if (!idx_full_vol_path(f, &vp))
-		return;
 	spin_lock(&idx_vols_lock);
 	v = idx_vol_lookup(sb);
 	if (v && v->pending && !v->conflict) {
@@ -2003,7 +2000,30 @@ static void idx_vol_path_hint(struct file *f)
 	}
 	spin_unlock(&idx_vols_lock);
 	if (take && sb->s_root->d_inode)
-		idx_rebuild_volume(sb->s_root->d_inode, &vp);
+		idx_rebuild_volume(sb->s_root->d_inode, vp);
+}
+
+static void idx_vol_path_hint(struct file *f)
+{
+	struct path vp;
+
+	if (idx_full_vol_path(f, &vp))
+		idx_vol_path_take(f->f_path.mnt->mnt_sb, &vp);
+}
+
+/* A query found the volume dirty: when its root shows the whole
+ * superblock, the pending rebuild can be queued from it. */
+void nexus_index_query_hint(const struct path *root)
+{
+	struct super_block *sb = root->mnt->mnt_sb;
+
+	if (root->mnt->mnt_root != sb->s_root || root->dentry != sb->s_root)
+		return;
+	if (!idx_store_ctx_ok() || !sb->s_root->d_inode)
+		return;
+	if (idx_vol_register(sb->s_root->d_inode))
+		return;
+	idx_vol_path_take(sb, root);
 }
 
 /* The superblock is going away and its watch with it (mark teardown). */

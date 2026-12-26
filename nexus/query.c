@@ -2390,8 +2390,10 @@ static int q_index_enumerate_body(struct query_ctx *ctx,
 		return 0;
 
 	/* A foreign mutation may have gone unnoticed: walk until a rebuild. */
-	if (nexus_index_is_dirty(root_inode))
+	if (nexus_index_is_dirty(root_inode)) {
+		nexus_index_query_hint(&ctx->root_path);
 		return 0;
+	}
 
 	q_collect_cmp(ctx->parsed.root, cands, &n_cands);
 	if (n_cands == 0)

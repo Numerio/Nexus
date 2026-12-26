@@ -10,6 +10,7 @@
 
 struct inode;
 struct dentry;
+struct path;
 struct super_block;
 
 int  nexus_index_init(void);
@@ -44,6 +45,9 @@ int nexus_index_enum(struct inode *volume_root, const char *index_name,
  * while it is set, and setting it queues a background rebuild. */
 void nexus_index_mark_dirty(struct inode *inode);
 bool nexus_index_is_dirty(struct inode *inode);
+
+/* Queue a pending rebuild from a query's root path. */
+void nexus_index_query_hint(const struct path *root);
 
 /* A foreign change seen by the volume watch (atomic context). The record
  * is fixed per inode by a worker; a full queue marks the volume dirty. */
