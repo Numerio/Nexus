@@ -325,6 +325,8 @@ long					nexus_port_find(struct nexus_team *team,
 void					nexus_port_ns_attach_team(struct nexus_team *team,
 							const struct cred *cred);
 void					nexus_port_ns_detach_team(struct nexus_team *team);
+void					nexus_port_ns_restamp_team(struct nexus_team *team,
+							const struct cred *cred);
 bool					nexus_port_ns_enforced(void);
 uint32_t				nexus_team_ns_of_tgid(pid_t tgid);
 bool					nexus_ns_object_visible(uint32_t team_ns,

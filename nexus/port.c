@@ -248,6 +248,22 @@ void nexus_port_ns_attach_team(struct nexus_team *team,
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 }
 
+/* Follow a cred change across exec: a team that outlives a setuid keeps
+ * its namespace but takes the new ids, and never keeps elevation off uid 0.
+ * Called under nexus_main_lock. */
+void nexus_port_ns_restamp_team(struct nexus_team *team,
+	const struct cred *cred)
+{
+	u32 uid = from_kuid(&init_user_ns, cred->uid);
+
+	if (uid == team->uid)
+		return;
+	team->uid = uid;
+	team->gid = from_kgid(&init_user_ns, cred->gid);
+	if (uid != 0)
+		team->elevated = false;
+}
+
 /* Drop the team from its namespace count and release the namespaces it
  * created; a keyed namespace nobody holds is freed. */
 void nexus_port_ns_detach_team(struct nexus_team *team)

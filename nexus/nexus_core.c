@@ -1738,6 +1738,7 @@ static int nexus_open(struct inode *nodp, struct file *filp)
 		mutex_unlock(&nexus_main_lock);
 		return -ENOMEM;
 	}
+	nexus_port_ns_restamp_team(team, current_cred());
 
 	if (current->pid == team->id) {
 		mutex_lock(&team->lock);
