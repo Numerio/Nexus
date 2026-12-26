@@ -1649,6 +1649,15 @@ static u32 nm_query_opcode(u32 mask, const char *xattr_name)
 	return 0;
 }
 
+static bool nm_is_store_sidecar(const char *name)
+{
+	size_t len = strlen(name);
+
+	return (len > 5 && !strcmp(name + len - 5, ".data"))
+		|| (len > 4 && !strcmp(name + len - 4, ".jnl"))
+		|| (len > 6 && !strcmp(name + len - 6, ".dirty"));
+}
+
 /* Atomic context: reference and enqueue only. */
 static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
 	const void *data, int data_type, struct inode *dir,
@@ -1660,9 +1669,6 @@ static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
 	const char *xattr_name = NULL;
 	const char *name = "";
 	u32 qop;
-
-	if (!nexus_query_have_live())
-		return 0;
 
 	if (data_type == FSNOTIFY_EVENT_XATTR) {
 		const struct fsnotify_xattr_event *xi = data;
@@ -1681,11 +1687,16 @@ static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
 	if (file_name)
 		name = file_name->name;
 
-	if (mask & (FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO))
-		nexus_index_mark_dirty(inode);
-	else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]
+	/* The store's own sidecar churn is not a foreign change. */
+	if (mask & (FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO)) {
+		if (!nm_is_store_sidecar(name))
+			nexus_index_mark_dirty(inode);
+	} else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]
 		 && !*this_cpu_ptr(&nexus_nm_ioctl_notify_depth))
 		nexus_index_mark_dirty(inode);
+
+	if (!nexus_query_have_live())
+		return 0;
 
 	qop = nm_query_opcode(mask, xattr_name);
 	if (qop)
@@ -1710,6 +1721,7 @@ static void nm_sb_freeing_mark(struct fsnotify_mark *mark,
 		list_del_rcu(&w->list);
 	}
 	spin_unlock(&nm_sb_list_lock);
+	nexus_index_sb_gone(w->sb);
 	fsnotify_put_mark(mark);
 }
 

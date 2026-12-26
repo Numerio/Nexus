@@ -41,6 +41,7 @@
 #include "index_store.h"
 #include "nexus.h"
 #include "volume.h"
+#include "node_monitor.h"
 
 
 /* xattr key names for index metadata (stored on the marker file) */
@@ -1813,6 +1814,90 @@ static void idx_ensure_replayed_locked(struct idx_content_lock *lk,
 	}
 }
 
+/* Per-volume registry: the first index use on a volume takes one sb watch
+ * reference, so foreign changes reach the index from then on. The entry
+ * dies with the superblock. */
+struct idx_vol {
+	struct list_head	list;
+	struct super_block	*sb;
+	char			uuid[UUID_STR_LEN];
+};
+
+static LIST_HEAD(idx_vols);
+static DEFINE_SPINLOCK(idx_vols_lock);
+static DEFINE_MUTEX(idx_vols_create);
+
+/* Caller holds idx_vols_lock. */
+static struct idx_vol *idx_vol_lookup(struct super_block *sb)
+{
+	struct idx_vol *v;
+
+	list_for_each_entry(v, &idx_vols, list)
+		if (v->sb == sb)
+			return v;
+	return NULL;
+}
+
+static int idx_vol_register(struct inode *inode)
+{
+	struct super_block *sb;
+	struct idx_vol *v;
+	int ret;
+
+	if (!inode || !inode->i_sb)
+		return -EINVAL;
+	sb = inode->i_sb;
+
+	spin_lock(&idx_vols_lock);
+	v = idx_vol_lookup(sb);
+	spin_unlock(&idx_vols_lock);
+	if (v)
+		return 0;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	ret = nexus_uuid_for_inode(inode, v->uuid);
+	if (ret) {
+		kfree(v);
+		return (ret == -ENODATA) ? -EOPNOTSUPP : ret;
+	}
+	v->sb = sb;
+
+	mutex_lock(&idx_vols_create);
+	spin_lock(&idx_vols_lock);
+	if (idx_vol_lookup(sb)) {
+		spin_unlock(&idx_vols_lock);
+		mutex_unlock(&idx_vols_create);
+		kfree(v);
+		return 0;
+	}
+	spin_unlock(&idx_vols_lock);
+	if (!nexus_nm_sb_watch_get(sb)) {
+		mutex_unlock(&idx_vols_create);
+		kfree(v);
+		return -EOPNOTSUPP;
+	}
+	spin_lock(&idx_vols_lock);
+	list_add_tail(&v->list, &idx_vols);
+	spin_unlock(&idx_vols_lock);
+	mutex_unlock(&idx_vols_create);
+	return 0;
+}
+
+/* The superblock is going away and its watch with it (mark teardown). */
+void nexus_index_sb_gone(struct super_block *sb)
+{
+	struct idx_vol *v;
+
+	spin_lock(&idx_vols_lock);
+	v = idx_vol_lookup(sb);
+	if (v)
+		list_del(&v->list);
+	spin_unlock(&idx_vols_lock);
+	kfree(v);
+}
+
 /* Content API: attr hook, query path, stat */
 
 static int __nexus_index_content_update(struct inode *inode, const char *index_name,
@@ -1853,6 +1938,9 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 		path_put(&mp);
 	}
 
+	ret = idx_vol_register(inode);
+	if (ret)
+		return ret;
 	ret = idx_read_entry_type(marker_path, &idx_type);
 	if (ret)
 		return ret;
@@ -1950,6 +2038,9 @@ static int __nexus_index_content_remove(struct inode *volume_root, const char *i
 			return (mret == -ENOENT) ? 0 : mret;
 		path_put(&mp);
 	}
+	ret = idx_vol_register(volume_root);
+	if (ret)
+		return ret;
 	ret = idx_read_entry_type(marker_path, &idx_type);
 	if (ret)
 		return ret;
@@ -2183,7 +2274,10 @@ static int __nexus_index_probe(struct inode *volume_root, const char *index_name
 	if (ret)
 		return ret;
 
-	return idx_read_entry_type(marker_path, type_out);
+	ret = idx_read_entry_type(marker_path, type_out);
+	if (ret)
+		return ret;
+	return idx_vol_register(volume_root);
 }
 
 /* Collect (parent, node) pairs under the index rwsem and resolve after it
@@ -2542,6 +2636,9 @@ static int __nexus_index_enum_body(struct inode *volume_root, const char *index_
 	ret = idx_read_entry_type(s->marker_path, &idx_type);
 	if (ret)
 		return ret;
+	ret = idx_vol_register(volume_root);
+	if (ret)
+		return ret;
 
 	if (is_glob && !idxo_key_is_stringy(idx_type))
 		return -EINVAL;
@@ -2885,6 +2982,20 @@ void nexus_index_exit(void)
 		(void)idx_jnl_drain(path);
 		idx_ino_map_free(lk);
 		kfree(lk);
+	}
+
+	for (;;) {
+		struct idx_vol *v;
+
+		spin_lock(&idx_vols_lock);
+		v = list_first_entry_or_null(&idx_vols, struct idx_vol, list);
+		if (v)
+			list_del(&v->list);
+		spin_unlock(&idx_vols_lock);
+		if (!v)
+			break;
+		nexus_nm_sb_watch_put(v->sb);
+		kfree(v);
 	}
 
 	nexus_index_store_exit();

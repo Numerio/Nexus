@@ -9,6 +9,7 @@
 #include <linux/types.h>
 
 struct inode;
+struct super_block;
 
 int  nexus_index_init(void);
 void nexus_index_exit(void);
@@ -61,5 +62,8 @@ void  nexus_index_lock_mark_replayed(void *lk);
 /* Rebuild accounting for the dirty state (index_store.c). */
 void  nexus_index_rebuild_begin(struct inode *vol);
 void  nexus_index_rebuild_end(struct inode *vol, bool ok);
+
+/* The superblock and its volume watch are gone. */
+void nexus_index_sb_gone(struct super_block *sb);
 
 #endif /* _NEXUS_INDEX_H */
