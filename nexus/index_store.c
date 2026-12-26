@@ -34,7 +34,7 @@
 #define IDX_DATA_SUFFIX  ".data"
 #define IDX_DIRTY_SUFFIX ".dirty"
 
-#define IDX_REBUILD_MAX_DEPTH 64
+#define IDX_REBUILD_MAX_DEPTH 2048
 #define ATTR_PREFIX_STR      NEXUS_ATTR_PREFIX
 
 /* Same values index.c uses for its marker paths. */
@@ -329,7 +329,13 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 				wi->indexed++;
 		}
 	} else if (S_ISDIR(inode->i_mode) &&
-		   wi->depth < IDX_REBUILD_MAX_DEPTH) {
+		   wi->depth >= IDX_REBUILD_MAX_DEPTH) {
+		/* An incomplete rebuild must leave the index dirty. */
+		if (!wi->err)
+			wi->err = -ELOOP;
+		dput(child);
+		return false;
+	} else if (S_ISDIR(inode->i_mode)) {
 		struct idx_rebuild_dir *d = kmalloc(sizeof(*d), GFP_KERNEL);
 
 		if (!d) {

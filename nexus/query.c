@@ -525,7 +525,8 @@ static void q_consume(struct q_lex *lx, const char *s)
 }
 
 /* Unescape [start, end) into a C string. *out_glob is set when the raw
- * text held an unescaped '*', '?' or '['. */
+ * text held an unescaped '*', '?' or '['; a glob keeps its escapes for
+ * q_glob_match. */
 static char *q_unescape_dup(const char *start, const char *end,
 			    bool *out_glob)
 {
@@ -549,6 +550,10 @@ static char *q_unescape_dup(const char *start, const char *end,
 		out[o++] = start[i];
 	}
 	out[o] = '\0';
+	if (glob) {
+		memcpy(out, start, len);
+		out[len] = '\0';
+	}
 	*out_glob = glob;
 	return out;
 }
@@ -850,7 +855,8 @@ static void q_parsed_free(struct q_parsed *p)
 	p->predicate = NULL;
 }
 
-/* Glob match (fnmatch-like: * ? [...], case-sensitive, no paths) */
+/* Glob match (fnmatch-like: * ? [...], '\' escapes, case-sensitive, no
+ * paths) */
 
 static bool q_glob_match(const char *pat, const char *str)
 {
@@ -858,8 +864,11 @@ static bool q_glob_match(const char *pat, const char *str)
 	const char *s = str;
 	const char *star = NULL;
 	const char *ss = NULL;
+	unsigned int steps = 0;
 
 	while (*s) {
+		if ((++steps & 4095) == 0)
+			cond_resched();
 		/* Run the star branch before equality, or a '*' pattern against a
 		 * literal '*' in the value misses files named "*x". */
 		if (*p == '*') {
@@ -891,6 +900,16 @@ static bool q_glob_match(const char *pat, const char *str)
 				s++;
 			} else if (*c != ']' && *s == '[') {
 				p++;
+				s++;
+			} else if (star) {
+				p = star + 1;
+				s = ++ss;
+			} else {
+				return false;
+			}
+		} else if (*p == '\\' && p[1] != '\0') {
+			if (p[1] == *s) {
+				p += 2;
 				s++;
 			} else if (star) {
 				p = star + 1;
@@ -1274,6 +1293,7 @@ struct q_walk_iter {
 	struct dir_context	base;
 	char			*names[Q_WALK_BATCH];
 	int			count;
+	int			next;
 	int			err;
 };
 
@@ -1316,6 +1336,7 @@ static void q_walk_batch_free(struct q_walk_iter *it)
 	for (i = 0; i < it->count; i++)
 		kfree(it->names[i]);
 	it->count = 0;
+	it->next = 0;
 }
 
 static int q_walk_open_dir(struct query_ctx *ctx, struct dentry *dir,
@@ -1335,8 +1356,8 @@ static int q_walk_open_dir(struct query_ctx *ctx, struct dentry *dir,
 	return 0;
 }
 
-/* Process one collected batch under the top frame: evaluate, record, and
- * push a frame for each subdirectory the opener may descend into. */
+/* Process the top frame's batch until it is consumed or a subdirectory is
+ * pushed; the batch resumes once that subtree is done. */
 static int q_walk_process_batch(struct query_ctx *ctx,
 	struct q_walk_frame *stack, int *sp)
 {
@@ -1344,7 +1365,10 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 	struct q_walk_iter *it = &cur->it;
 	int i, ret = 0;
 
-	for (i = 0; i < it->count; i++) {
+	while (it->next < it->count) {
+		bool pushed = false;
+
+		i = it->next++;
 		struct dentry *child;
 		struct inode *inode;
 
@@ -1398,9 +1422,14 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 				nf->f = f;
 				nf->dir = dget(child);
 				(*sp)++;
+				pushed = true;
 			}
-		}
+		} else if (S_ISDIR(inode->i_mode) && *sp >= QUERY_MAX_DEPTH)
+			pr_warn_ratelimited("nexus: query walk depth cap %d reached\n",
+				QUERY_MAX_DEPTH);
 		dput(child);
+		if (pushed)
+			break;
 	}
 	return 0;
 }
@@ -1444,6 +1473,14 @@ static int q_walk_volume(struct query_ctx *ctx)
 		}
 		cond_resched();
 
+		if (top->it.next < top->it.count) {
+			ret = q_walk_process_batch(ctx, stack, &sp);
+			if (stack[idx].it.next >= stack[idx].it.count)
+				q_walk_batch_free(&stack[idx].it);
+			continue;
+		}
+		q_walk_batch_free(&top->it);
+
 		cret = iterate_dir(top->f, &top->it.base);
 		if (top->it.err)
 			cret = top->it.err;
@@ -1465,7 +1502,8 @@ static int q_walk_volume(struct query_ctx *ctx)
 		}
 
 		ret = q_walk_process_batch(ctx, stack, &sp);
-		q_walk_batch_free(&stack[idx].it);
+		if (stack[idx].it.next >= stack[idx].it.count)
+			q_walk_batch_free(&stack[idx].it);
 	}
 
 	while (sp > 0) {
