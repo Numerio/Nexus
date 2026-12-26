@@ -2356,7 +2356,7 @@ static int idx_q_reput(struct inode *root, struct dentry *d,
 	sz = vfs_getxattr(&nop_mnt_idmap, d, xn, NULL, 0);
 	if (sz < 0 && sz != -ENODATA && sz != -ERANGE)
 		return sz == -EOPNOTSUPP ? 0 : (int)sz;
-	if (sz <= 4 || sz > 4 + IDX_VALUE_MAX) {
+	if (sz <= 4) {
 		if (remove_gone)
 			return nexus_index_content_remove(root, name,
 							  inode->i_ino);
@@ -2515,8 +2515,10 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 
 	if (!inode || !index_name || !value || node_ino == 0)
 		return -EINVAL;
-	if (value_len == 0 || value_len > IDX_VALUE_MAX)
+	if (value_len == 0)
 		return -EINVAL;
+	if (value_len > IDX_VALUE_MAX)
+		value_len = IDX_VALUE_MAX;
 
 	ret = nexus_uuid_for_inode(inode, uuid);
 	if (ret)
@@ -2685,8 +2687,10 @@ static int __nexus_index_tree_apply_put(struct inode *inode, const char *index_n
 
 	if (!inode || !index_name || !value || node_ino == 0)
 		return -EINVAL;
-	if (value_len == 0 || value_len > IDX_VALUE_MAX)
+	if (value_len == 0)
 		return -EINVAL;
+	if (value_len > IDX_VALUE_MAX)
+		value_len = IDX_VALUE_MAX;
 
 	ret = nexus_uuid_for_inode(inode, uuid);
 	if (ret)
@@ -3243,7 +3247,7 @@ static int __nexus_index_enum_body(struct inode *volume_root, const char *index_
 
 	if (!volume_root || !index_name || !value || !emit)
 		return -EINVAL;
-	if (value_len == 0 || value_len > IDXO_KEY_MAX)
+	if (value_len == 0 || (is_glob && value_len > IDXO_KEY_MAX))
 		return -EINVAL;
 
 	ret = nexus_uuid_for_inode(volume_root, uuid);

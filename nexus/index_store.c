@@ -245,7 +245,8 @@ struct idx_rebuild_iter {
 	struct list_head	 pending;
 	char			 xattr_name[XATTR_NAME_MAX + 1];
 	char			 nbuf[256];
-	char			 payload[4 + IDX_VALUE_MAX];
+	char			*payload;
+	size_t			 payload_cap;
 	int			 depth;
 	int			 err;
 	u64			 scanned;
@@ -298,7 +299,22 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 		ssize_t got;
 
 		got = vfs_getxattr(&nop_mnt_idmap, child, wi->xattr_name,
-				   wi->payload, sizeof(wi->payload));
+				   NULL, 0);
+		if (got > 4 && (size_t)got > wi->payload_cap) {
+			kvfree(wi->payload);
+			wi->payload_cap = 0;
+			wi->payload = kvmalloc(got, GFP_KERNEL);
+			if (!wi->payload) {
+				dput(child);
+				wi->err = -ENOMEM;
+				return false;
+			}
+			wi->payload_cap = got;
+		}
+		if (got > 4)
+			got = vfs_getxattr(&nop_mnt_idmap, child,
+					   wi->xattr_name, wi->payload,
+					   wi->payload_cap);
 		if (got > 4) {
 			/* Payload is a 4-byte le type then the data. */
 			struct timespec64 ts;
@@ -456,6 +472,7 @@ out:
 			path_put(&d->path);
 			kfree(d);
 		}
+		kvfree(itp->payload);
 		kfree(itp);
 	}
 	/* Fold and clear the dirty flag only on full success. */

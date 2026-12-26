@@ -185,7 +185,7 @@ int idxo_key_from_value(u32 type, const u8 *val, u32 val_len,
 {
 	u32 need;
 
-	if (!val || !out || !out_len || val_len == 0 || val_len > IDXO_KEY_MAX)
+	if (!val || !out || !out_len || val_len == 0)
 		return -EINVAL;
 
 	switch (type) {
@@ -208,9 +208,14 @@ int idxo_key_from_value(u32 type, const u8 *val, u32 val_len,
 			val_len--;
 		if (val_len == 0)
 			return -EINVAL;
+		/* Longer text is keyed by its prefix; queries re-check. */
+		if (val_len > IDXO_KEY_MAX)
+			val_len = IDXO_KEY_MAX;
 		need = val_len;
 		break;
 	case IDXO_TYPE_RAW:
+		if (val_len > IDXO_KEY_MAX)
+			val_len = IDXO_KEY_MAX;
 		need = val_len;
 		break;
 	default:
@@ -306,15 +311,20 @@ int idxo_key_from_string(u32 type, const char *s, u32 s_len,
 	u64 v;
 	int ret;
 
-	if (!s || !out || !out_len || s_len > IDXO_KEY_MAX)
+	if (!s || !out || !out_len)
 		return -EINVAL;
 
 	if (idxo_key_is_stringy(type)) {
+		if (s_len > IDXO_KEY_MAX)
+			s_len = IDXO_KEY_MAX;
 		if (s_len)
 			memcpy(out, s, s_len);
 		*out_len = s_len;
 		return 0;
 	}
+
+	if (s_len > IDXO_KEY_MAX)
+		return -EINVAL;
 
 	switch (type) {
 	case IDXO_TYPE_INT32:
