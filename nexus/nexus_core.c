@@ -510,8 +510,12 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 		GFP_NOWAIT);
 	spin_unlock_irqrestore(&nexus_teams_lock, flags);
 	idr_preload_end();
-	if (ret < 0)
+	if (ret < 0) {
+		/* Unreachable by id: tear it down rather than keep it listed. */
 		pr_warn("nexus: idr_alloc failed for team %d\n", team->id);
+		nexus_team_destroy(team);
+		return NULL;
+	}
 
 	pr_debug("nexus: tgid=%d new team\n", tgid);
 	return team;
