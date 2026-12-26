@@ -4,7 +4,8 @@
  *
  * Port namespace table core; see port_ns.h for the rules. No kernel
  * headers and no locks, the kernel caller serializes access. Slot index + 1
- * is the namespace id, so 0 stays "none" and freed slots recycle.
+ * plus a generation is the namespace id, so 0 stays "none" and freed
+ * slots recycle under a new id.
  */
 
 #include "port_ns.h"
@@ -15,19 +16,23 @@ pns_table_init(struct pns_table* table)
 {
 	u32 i;
 
-	for (i = 0; i < PNS_MAX_NAMESPACES; i++)
+	for (i = 0; i < PNS_MAX_NAMESPACES; i++) {
 		table->slots[i].id = 0;
+		table->slots[i].gen = 0;
+	}
 }
 
 
 static struct pns_namespace*
 pns_lookup(struct pns_table* table, u32 id)
 {
-	if (id == 0 || id > PNS_MAX_NAMESPACES)
+	u32 slot = id & PNS_SLOT_MASK;
+
+	if (slot == 0 || slot > PNS_MAX_NAMESPACES)
 		return NULL;
-	if (table->slots[id - 1].id != id)
+	if (table->slots[slot - 1].id != id)
 		return NULL;
-	return &table->slots[id - 1];
+	return &table->slots[slot - 1];
 }
 
 
@@ -74,12 +79,16 @@ pns_alloc_slot(struct pns_table* table, u32 uid, u64 key, u32 parent,
 	}
 
 	i = first_free;
-	table->slots[i].id = i + 1;
+	table->slots[i].id = (table->slots[i].gen << PNS_SLOT_BITS) | (i + 1);
+	table->slots[i].teams = 0;
+	table->slots[i].children = 0;
 	table->slots[i].owner_uid = uid;
 	table->slots[i].key = key;
 	table->slots[i].parent = parent;
 	table->slots[i].depth = depth;
-	*out_id = i + 1;
+	if (p != NULL)
+		p->children++;
+	*out_id = table->slots[i].id;
 	return PNS_OK;
 }
 
@@ -107,6 +116,51 @@ pns_create_session(struct pns_table* table, u32 uid, u64 key, u32 parent,
 	if (key == 0)
 		return PNS_ERR_INVALID;
 	return pns_alloc_slot(table, uid, key, parent, 1, out_id);
+}
+
+
+void
+pns_team_attach(struct pns_table* table, u32 id)
+{
+	struct pns_namespace* ns = pns_lookup(table, id);
+
+	if (ns != NULL)
+		ns->teams++;
+}
+
+
+void
+pns_team_detach(struct pns_table* table, u32 id)
+{
+	struct pns_namespace* ns = pns_lookup(table, id);
+
+	if (ns == NULL)
+		return;
+	if (ns->teams > 0)
+		ns->teams--;
+
+	/* Free empty keyed namespaces, then any parent this empties. */
+	while (ns != NULL && ns->key != 0 && ns->teams == 0
+			&& ns->children == 0) {
+		u32 parent = ns->parent;
+
+		ns->id = 0;
+		ns->key = 0;
+		ns->gen++;
+		ns = pns_lookup(table, parent);
+		if (ns != NULL && ns->children > 0)
+			ns->children--;
+	}
+}
+
+
+void
+pns_team_move(struct pns_table* table, u32 from, u32 to)
+{
+	if (from == to)
+		return;
+	pns_team_attach(table, to);
+	pns_team_detach(table, from);
 }
 
 
@@ -181,6 +235,7 @@ pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth, u32 team_ns)
 		if (cur == port_ns)
 			return PNS_GATE_VISIBLE;
 	}
+
 	return PNS_GATE_HIDDEN;
 }
 

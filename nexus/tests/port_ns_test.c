@@ -29,7 +29,8 @@ nested(void)
 	CHECK(pns_create_session(&table, 1000, 3, b, &c) == PNS_OK);
 	CHECK(pns_create_session(&table, 1000, 4, a, &sib) == PNS_OK);
 	CHECK(pns_parent(&table, c) == b && pns_depth(&table, c) == 3);
-	CHECK(pns_create_session(&table, 1, 5, 9999, &n) == PNS_ERR_NOT_FOUND);
+	CHECK(pns_create_session(&table, 1, 5, 9999, &n)
+		== PNS_ERR_NOT_FOUND);
 
 	/* join: own ns or direct child only */
 	CHECK(pns_join(&table, b, 2, 1000, a) == PNS_OK);
@@ -82,6 +83,58 @@ nested(void)
 }
 
 
+static void
+lifecycle(void)
+{
+	u32 p, a, b, c, i, old, again;
+
+	pns_table_init(&table);
+	CHECK(pns_create_session(&table, 0, 1, 0, &p) == PNS_OK);
+	pns_team_attach(&table, p);
+
+	/* 300 create/join/leave cycles under one parent never hit a quota */
+	for (i = 0; i < 300; i++) {
+		CHECK(pns_create_session(&table, 1000, i + 10, p, &a)
+			== PNS_OK);
+		pns_team_move(&table, p, a);
+		pns_team_move(&table, a, p);
+		CHECK(pns_parent(&table, a) == 0);
+		CHECK(!pns_is_keyed(&table, a));
+	}
+	/* the parent stayed: it still has a team */
+	CHECK(pns_is_keyed(&table, p));
+
+	/* a freed slot reused gets a new id; the old id stays dead */
+	CHECK(pns_create_session(&table, 1000, 77, p, &old) == PNS_OK);
+	pns_team_attach(&table, old);
+	pns_team_detach(&table, old);
+	CHECK(!pns_is_keyed(&table, old));
+	CHECK(pns_create_session(&table, 1000, 78, p, &again) == PNS_OK);
+	CHECK(again != old && (again & PNS_SLOT_MASK) == (old & PNS_SLOT_MASK));
+	CHECK(pns_gate_edge(&table, old, 8, again) == PNS_GATE_HIDDEN);
+	CHECK(pns_gate_edge(&table, old, 8, p) == PNS_GATE_HIDDEN);
+	CHECK(pns_join(&table, old, 77, 1000, p) == PNS_ERR_NOT_FOUND);
+
+	/* a namespace with a live child is kept, then freed with it */
+	pns_table_init(&table);
+	CHECK(pns_create_session(&table, 0, 1, 0, &a) == PNS_OK);
+	CHECK(pns_create_session(&table, 0, 2, a, &b) == PNS_OK);
+	pns_team_attach(&table, a);
+	pns_team_attach(&table, b);
+	pns_team_detach(&table, a);
+	CHECK(pns_is_keyed(&table, a));
+	pns_team_detach(&table, b);
+	CHECK(!pns_is_keyed(&table, a) && !pns_is_keyed(&table, b));
+
+	/* uid namespaces and the root are permanent */
+	CHECK(pns_uid_ns(&table, 1000, &c) == PNS_OK);
+	pns_team_attach(&table, c);
+	pns_team_detach(&table, c);
+	pns_team_detach(&table, 0);
+	CHECK(pns_join(&table, c, 0, 1000, 0) == PNS_OK);
+}
+
+
 int
 main(void)
 {
@@ -113,6 +166,7 @@ main(void)
 	CHECK(pns_port_access(&table, uid_ns, 1, 0, uid_ns, 0) == PNS_OK);
 
 	nested();
+	lifecycle();
 
 	printf(failures ? "port_ns: %d failures\n" : "port_ns: ok\n", failures);
 	return failures != 0;

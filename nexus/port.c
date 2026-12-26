@@ -240,7 +240,20 @@ void nexus_port_ns_attach_team(struct nexus_team *team,
 		pns_uid_ns(&nexus_pns_table, uid, &ns_id);
 	else
 		ns_id = team->fork_ns;
+	pns_team_attach(&nexus_pns_table, ns_id);
 	WRITE_ONCE(team->ns_id, ns_id);
+	spin_unlock_irqrestore(&nexus_pns_lock, flags);
+}
+
+/* Drop the team from its namespace count; a keyed namespace left with no
+ * teams and no children is freed. */
+void nexus_port_ns_detach_team(struct nexus_team *team)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&nexus_pns_lock, flags);
+	nexus_pns_init_locked();
+	pns_team_detach(&nexus_pns_table, READ_ONCE(team->ns_id));
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 }
 
@@ -309,11 +322,15 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 	status = pns_join(&nexus_pns_table, data.id, data.key,
 		from_kuid(&init_user_ns, current_uid()),
 		READ_ONCE(team->ns_id));
+	if (status == PNS_OK) {
+		pns_team_move(&nexus_pns_table, READ_ONCE(team->ns_id),
+			data.id);
+		WRITE_ONCE(team->ns_id, data.id);
+	}
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 
 	switch (status) {
 	case PNS_OK:
-		WRITE_ONCE(team->ns_id, data.id);
 		data.ret = B_OK;
 		break;
 	case PNS_ERR_NOT_FOUND:

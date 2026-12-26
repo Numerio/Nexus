@@ -22,7 +22,8 @@
  * ports of an ancestor namespace flagged service-visible for at least the
  * number of edges between them; that path still honours elevation. Sibling
  * and descendant namespaces are never visible. A namespace is joined only
- * from its own namespace or its direct parent.
+ * from its own namespace or its direct parent. A keyed namespace is freed
+ * when its last team leaves and it has no child namespaces.
  */
 
 #ifndef _NEXUS_PORT_NS_H
@@ -43,6 +44,10 @@ typedef uint64_t u64;
 #endif
 
 #define PNS_MAX_NAMESPACES	4096
+/* Namespace id: generation << PNS_SLOT_BITS | slot index + 1, so an id
+ * kept by an object never matches a later namespace in the same slot. */
+#define PNS_SLOT_BITS		13
+#define PNS_SLOT_MASK		((1u << PNS_SLOT_BITS) - 1)
 #define PNS_MAX_DEPTH		8
 /* Per creating uid (uid 0 exempt, it is the broker) and per parent. */
 #define PNS_QUOTA_UID		64
@@ -56,6 +61,9 @@ struct pns_namespace {
 	u64	key;		/* 0 = uid namespace; else session token */
 	u32	parent;		/* 0 = root */
 	u32	depth;		/* 1 = child of the root */
+	u32	teams;		/* teams currently placed here */
+	u32	children;	/* live child namespaces */
+	u32	gen;		/* bumped each time the slot is freed */
 };
 
 struct pns_table {
@@ -81,6 +89,12 @@ void pns_table_init(struct pns_table* table);
 int pns_uid_ns(struct pns_table* table, u32 uid, u32* out_id);
 int pns_create_session(struct pns_table* table, u32 uid, u64 key,
 			u32 parent, u32* out_id);
+/* Team placement counts. A keyed namespace with no teams and no child
+ * namespaces is freed when its last team leaves; keyless uid namespaces
+ * and the root are permanent. Ids that are 0 or unknown are ignored. */
+void pns_team_attach(struct pns_table* table, u32 id);
+void pns_team_detach(struct pns_table* table, u32 id);
+void pns_team_move(struct pns_table* table, u32 from, u32 to);
 /* caller_ns is the joining team's current namespace: only that one or a
  * direct child may be joined. */
 int pns_join(struct pns_table* table, u32 id, u64 key, u32 uid,

@@ -496,6 +496,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 
 	team->main_thread = nexus_thread_init(team, team->id, NULL);
 	if (team->main_thread == NULL) {
+		nexus_port_ns_detach_team(team);
 		kfree(team);
 		return NULL;
 	}
@@ -567,6 +568,7 @@ static void nexus_team_destroy(struct nexus_team *team)
 	 * release underflows. vref_team_exit stays after the callbacks and
 	 * runs last so it can warn on orphan pinned refs. */
 	nexus_port_team_teardown(team);
+	nexus_port_ns_detach_team(team);
 
 	nexus_vref_team_exit(team->id);
 	nexus_team_ref_team_exit(team->id);
