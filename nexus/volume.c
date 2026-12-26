@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/string.h>
 #include <linux/uuid.h>
+#include <linux/magic.h>
 
 #include "nexus.h"
 #include "nexus_private.h"
@@ -69,6 +70,11 @@ int nexus_uuid_for_inode(struct inode *inode, char *out)
 
 	// Bail if s_uuid is the zero uuid (tmpfs/proc/sys/etc.) */
 	if (uuid_is_null((uuid_t *)&inode->i_sb->s_uuid))
+		return -ENODATA;
+
+	/* btrfs subvolumes share a superblock and reuse inode numbers, so
+	 * index records cannot name a file: no index, queries walk. */
+	if (inode->i_sb->s_magic == BTRFS_SUPER_MAGIC)
 		return -ENODATA;
 
 	// %pUb formats a uuid_t as 36-char lowercase canonical form
