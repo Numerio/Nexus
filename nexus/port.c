@@ -336,6 +336,7 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 {
 	struct nexus_ns_join data;
 	unsigned long flags;
+	bool moved;
 	int status;
 
 	if (copy_from_user(&data, (struct __user nexus_ns_join*)arg,
@@ -347,7 +348,8 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 	status = pns_join(&nexus_pns_table, data.id, data.key,
 		from_kuid(&init_user_ns, current_uid()),
 		READ_ONCE(team->ns_id));
-	if (status == PNS_OK && READ_ONCE(team->ns_id) != data.id) {
+	moved = status == PNS_OK && READ_ONCE(team->ns_id) != data.id;
+	if (moved) {
 		pns_team_move(&nexus_pns_table, READ_ONCE(team->ns_id),
 			data.id);
 		WRITE_ONCE(team->ns_id, data.id);
@@ -355,6 +357,22 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 		team->elevated = false;
 	}
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
+
+	/* The team's ports move with it, so its peers there can reach them. */
+	if (moved) {
+		struct rb_node *node;
+
+		mutex_lock(&team->lock);
+		for (node = rb_first(&team->ports); node != NULL;
+				node = rb_next(node)) {
+			struct nexus_port *p = rb_entry(node, struct nexus_port,
+				node);
+
+			WRITE_ONCE(p->ns_id, data.id);
+			p->elevated = false;
+		}
+		mutex_unlock(&team->lock);
+	}
 
 	switch (status) {
 	case PNS_OK:
@@ -524,9 +542,12 @@ static void nexus_port_note_contact(struct nexus_port *port,
 static bool nexus_port_visible(struct nexus_port *port,
 	struct nexus_team *team)
 {
-	return nexus_ns_visible(READ_ONCE(team->ns_id), team->elevated,
+	pid_t owner = READ_ONCE(port->team_id);
+
+	return owner == team->id
+		|| nexus_ns_visible(READ_ONCE(team->ns_id), team->elevated,
 			port->ns_id, port->elevated, port->svc_depth)
-		|| nexus_team_has_contact(team, READ_ONCE(port->team_id));
+		|| nexus_team_has_contact(team, owner);
 }
 
 /* For the area module: namespace of the team owning tgid (0 when it has
