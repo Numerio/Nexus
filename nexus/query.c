@@ -38,6 +38,7 @@
 #include <linux/mutex.h>
 #include <linux/fsnotify.h>
 #include <linux/cred.h>
+#include <linux/security.h>
 #include <linux/xattr.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 #include <linux/unaligned.h>
@@ -1030,14 +1031,27 @@ static int q_read_attr(struct query_ctx *ctx, struct dentry *dentry,
 		return 0;
 	}
 
-	/* Stat attributes need no read-permission check and no xattr read. */
+	/* Stat attributes need no xattr read; the LSM getattr hook still applies. */
 	if (strcmp(attr, "size") == 0 || strcmp(attr, "last_modified") == 0
 	    || strcmp(attr, "created") == 0) {
 		struct inode *inode = d_inode(dentry);
 		s64 v;
 
+		const struct cred *old;
+		struct path gp = { .mnt = ctx->root_path.mnt,
+				   .dentry = dentry };
+		struct kstat st;
+		int gret;
+
 		if (!inode)
 			return -ENOENT;
+		/* vfs_getattr runs the LSM getattr hook. */
+		old = override_creds(ctx->cred);
+		gret = vfs_getattr(&gp, &st, STATX_SIZE | STATX_MTIME,
+				   AT_STATX_DONT_SYNC);
+		revert_creds(old);
+		if (gret)
+			return gret;
 		if (attr[0] == 's')
 			v = i_size_read(inode);
 		else if (attr[0] == 'l')
