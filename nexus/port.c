@@ -347,10 +347,12 @@ long nexus_ns_join(struct nexus_team *team, unsigned long arg)
 	status = pns_join(&nexus_pns_table, data.id, data.key,
 		from_kuid(&init_user_ns, current_uid()),
 		READ_ONCE(team->ns_id));
-	if (status == PNS_OK) {
+	if (status == PNS_OK && READ_ONCE(team->ns_id) != data.id) {
 		pns_team_move(&nexus_pns_table, READ_ONCE(team->ns_id),
 			data.id);
 		WRITE_ONCE(team->ns_id, data.id);
+		/* A team that joins is a plain member, root or not. */
+		team->elevated = false;
 	}
 	spin_unlock_irqrestore(&nexus_pns_lock, flags);
 
