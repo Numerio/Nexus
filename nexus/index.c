@@ -1442,6 +1442,9 @@ static void idx_kfree(void *ptr)
 	kvfree(ptr);
 }
 
+/* Largest legacy record stream converted in memory. */
+#define IDX_MIGRATE_MAX	(256LL << 20)
+
 /* Open the .data file and load the tree. migrate=true converts a legacy
  * record stream in place. An image of a type other than expected_type is
  * refused with -EINVAL: callers fall back to the scan or skip. */
@@ -1482,6 +1485,10 @@ static int idx_tree_open(const char *data_path, bool migrate,
 		loff_t sz = i_size_read(file_inode(f));
 		u8 *old = NULL;
 
+		if (sz > IDX_MIGRATE_MAX) {
+			ret = -EFBIG;
+			goto fail;
+		}
 		if (sz > 0) {
 			old = kvmalloc((size_t)sz, GFP_KERNEL);
 			if (!old) {
