@@ -2415,6 +2415,13 @@ static int idx_q_apply(struct inode *root, struct idx_qitem *it,
 	}
 
 	d = d_find_alias(it->inode);
+	if (!d && parent) {
+		/* No cached name: the event's parent is enough, and a
+		 * disconnected alias still reads the attributes. */
+		d = d_obtain_alias(igrab(it->inode));
+		if (IS_ERR(d))
+			d = NULL;
+	}
 	if (!d)
 		return 0;	/* unlinked since */
 	if (!parent) {
