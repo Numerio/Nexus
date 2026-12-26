@@ -1732,6 +1732,8 @@ static bool q_dir_chain_listable(struct query_ctx *ctx, struct dentry *dir)
 {
 	struct dentry *d;
 
+	if (!is_subdir(dir, ctx->root_path.dentry))
+		return false;
 	if (capable(CAP_DAC_READ_SEARCH))
 		return true;
 
@@ -2217,7 +2219,8 @@ static int q_index_emit_one(u64 parent_ino, u64 node_ino, void *ctx)
 
 	/* dentry_open does no DAC check: the opener must be able to
 	 * list the parent and every directory above it. */
-	if (!q_dir_chain_listable(qctx, pdent)) {
+	if (!is_subdir(pdent, qctx->root_path.dentry)
+	    || !q_dir_chain_listable(qctx, pdent)) {
 		dput(pdent);
 		return 0;
 	}
@@ -2424,12 +2427,13 @@ long nexus_query_ioctl_open(unsigned long arg)
 	if (ret)
 		goto out_free;
 
-	/* Pin the superblock root so the query covers the whole volume. */
+	/* Root at the caller's mount root: a bind mount of a subdirectory
+	 * sees only that subtree. */
 	{
 		struct path root;
 
 		root.mnt = target_file->f_path.mnt;
-		root.dentry = dget(inode->i_sb->s_root);
+		root.dentry = dget(root.mnt->mnt_root);
 		mntget(root.mnt);
 		ctx->root_path = root;
 		ctx->root_ino = root.dentry->d_inode
