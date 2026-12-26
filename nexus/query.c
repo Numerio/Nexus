@@ -993,6 +993,12 @@ struct query_ctx {
 	spinlock_t	lock;
 	bool		torn_down;
 	struct q_live	*live;
+
+	/* Live sub-walk: matches go to walk_hit instead of the result
+	 * list, and the walk stops with -E2BIG after walk_budget entries. */
+	int		(*walk_hit)(struct query_ctx *ctx, struct dentry *parent,
+				    struct dentry *child);
+	int		walk_budget;
 };
 
 #define Q_ATTR_FAST_LEN 128
@@ -1392,10 +1398,19 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 			continue;
 		}
 
+		if (ctx->walk_hit && ctx->walk_budget-- <= 0) {
+			dput(child);
+			return -E2BIG;
+		}
+
 		if (q_eval_node(ctx, ctx->parsed.root, child, NULL)) {
-			ret = q_add_result(ctx, cur->dir, child, inode->i_ino,
-				q_dtype_from_mode(inode->i_mode),
-				child->d_name.name, child->d_name.len);
+			if (ctx->walk_hit)
+				ret = ctx->walk_hit(ctx, cur->dir, child);
+			else
+				ret = q_add_result(ctx, cur->dir, child,
+					inode->i_ino,
+					q_dtype_from_mode(inode->i_mode),
+					child->d_name.name, child->d_name.len);
 			if (ret) {
 				dput(child);
 				return ret;
@@ -1434,7 +1449,7 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 	return 0;
 }
 
-static int q_walk_volume(struct query_ctx *ctx)
+static int q_walk_tree(struct query_ctx *ctx, struct dentry *start)
 {
 	struct q_walk_frame *stack;
 	int sp = 0, ret;
@@ -1444,11 +1459,11 @@ static int q_walk_volume(struct query_ctx *ctx)
 		return -ENOMEM;
 
 	/* An unreadable volume root yields an empty result, hard failures abort. */
-	ret = q_check_dir_readable(ctx, ctx->root_path.dentry);
+	ret = q_check_dir_readable(ctx, start);
 	if (ret == -EACCES || ret == -EPERM)
 		ret = 0;
 	if (ret == 0) {
-		struct dentry *root = dget(ctx->root_path.dentry);
+		struct dentry *root = dget(start);
 
 		ret = q_walk_open_dir(ctx, root, &stack[0].f);
 		if (ret == -EACCES || ret == -EPERM || ret == -ESTALE
@@ -1514,6 +1529,11 @@ static int q_walk_volume(struct query_ctx *ctx)
 	}
 	kfree(stack);
 	return ret;
+}
+
+static int q_walk_volume(struct query_ctx *ctx)
+{
+	return q_walk_tree(ctx, ctx->root_path.dentry);
 }
 
 /* Result handle fops */
@@ -1645,6 +1665,8 @@ struct q_acct {
 
 static atomic_t q_members_total = ATOMIC_INIT(0);
 
+#define Q_UNLISTED_MAX 64
+
 struct q_live {
 	struct hlist_node	node;
 	struct q_acct		*acct;
@@ -1654,6 +1676,8 @@ struct q_live {
 	u32			member_count;
 	kuid_t			uid;	/* opener, for the per-uid cap */
 	bool			seeded;	/* worker skips the query until set */
+	u64			unlisted[Q_UNLISTED_MAX];	/* recent unlistable dirs */
+	u32			unlisted_pos;
 	struct mem_cgroup	*memcg;	/* opener's, charged for members */
 };
 
@@ -1814,8 +1838,8 @@ static void q_remove_gone(struct nexus_query_event *ev)
 	mutex_unlock(&q_live_table_lock);
 }
 
-/* A directory's mode changed: members beneath it the opener can no longer
- * see are REMOVED. Regained visibility does not re-add. Called with the
+/* A directory's mode changed or it moved: members beneath it that left the
+ * root or the opener can no longer see are REMOVED. Called with the
  * opener's cred overridden and q_live_table_lock held. */
 static void q_recheck_under(struct q_live *ql, struct dentry *dir, u64 dir_ino,
 			    int *budget)
@@ -1826,7 +1850,7 @@ static void q_recheck_under(struct q_live *ql, struct dentry *dir, u64 dir_ino,
 	struct hlist_node *tmp;
 	int b;
 
-	if (!root || (!is_subdir(dir, root) && !is_subdir(root, dir)))
+	if (!root)
 		return;
 	for (b = 0; b < (1 << Q_MEMBER_HASH_BITS); b++) {
 		hlist_for_each_entry_safe(m, tmp, &ql->members[b], node) {
@@ -1835,8 +1859,10 @@ static void q_recheck_under(struct q_live *ql, struct dentry *dir, u64 dir_ino,
 			/* Members past the budget keep their state until a later event. */
 			if ((*budget)-- <= 0)
 				return;
+			/* Moved out of the root, or no longer listable. */
 			if (m->ino == dir_ino || !is_subdir(m->dentry, dir)
-			    || q_event_visible(ctx, m->dentry))
+			    || (is_subdir(m->dentry, root)
+				&& q_event_visible(ctx, m->dentry)))
 				continue;
 			take_dentry_name_snapshot(&snap, m->dentry);
 			q_send_live(ctx, B_ENTRY_REMOVED, m->node_vref,
@@ -1846,6 +1872,76 @@ static void q_recheck_under(struct q_live *ql, struct dentry *dir, u64 dir_ino,
 		}
 		cond_resched();
 	}
+}
+
+/* Announce a node that entered the result set; false when untracked. */
+static void q_live_add(struct q_live *ql, struct dentry *dentry,
+		       struct dentry *parent, const char *name)
+{
+	struct query_ctx *ctx = ql->ctx;
+	struct path node_path = { .mnt = ctx->root_path.mnt,
+				  .dentry = dentry };
+	int32_t node_vref, dir_vref;
+	u64 ino = d_inode(dentry)->i_ino;
+
+	node_vref = nexus_vref_create_from_path(&node_path,
+			q_vref_mode(ctx->idmap, dentry));
+	if (node_vref < 0)
+		return;
+	dir_vref = q_dir_vref_get(ctx, parent);
+	if (dir_vref < 0) {
+		nexus_vref_drop_kernel_ref(node_vref);
+		return;
+	}
+	q_send_live(ctx, B_ENTRY_CREATED, node_vref, dir_vref, name);
+	if (!q_member_add(ql, ino, node_vref, dir_vref, dentry))
+		nexus_vref_drop_kernel_ref(node_vref);
+}
+
+static int q_subwalk_hit(struct query_ctx *ctx, struct dentry *parent,
+			 struct dentry *child)
+{
+	struct q_live *ql = ctx->live;
+	struct inode *inode = d_inode(child);
+
+	if (!inode || q_member_find(ql, inode->i_ino) || !q_member_room(ql))
+		return 0;
+	q_live_add(ql, child, parent, (const char *)child->d_name.name);
+	return 0;
+}
+
+/* A directory moved into the root or became listable: its subtree may now
+ * hold matches. Bounded; past the budget the rest is not announced. Called
+ * with the opener's cred overridden and q_live_table_lock held. */
+static void q_live_subwalk(struct q_live *ql, struct dentry *dir, bool moved)
+{
+	struct query_ctx *ctx = ql->ctx;
+	u64 ino = d_inode(dir)->i_ino;
+	bool listable, was_unlisted = false;
+	int i, ret;
+
+	if (!is_subdir(dir, ctx->root_path.dentry))
+		return;
+	listable = q_event_visible(ctx, dir)
+		   && q_check_dir_readable(ctx, dir) == 0;
+	for (i = 0; i < Q_UNLISTED_MAX; i++)
+		if (ql->unlisted[i] == ino) {
+			ql->unlisted[i] = 0;
+			was_unlisted = true;
+		}
+	if (!listable) {
+		ql->unlisted[ql->unlisted_pos++ % Q_UNLISTED_MAX] = ino;
+		return;
+	}
+	/* A chmod walks only on an unlistable to listable transition. */
+	if (!moved && !was_unlisted)
+		return;
+	ctx->walk_hit = q_subwalk_hit;
+	ctx->walk_budget = Q_RECHECK_BUDGET;
+	ret = q_walk_tree(ctx, dir);
+	ctx->walk_hit = NULL;
+	if (ret == -E2BIG)
+		pr_warn_ratelimited("nexus: live query sub-walk over budget, re-run the query\n");
 }
 
 void nexus_query_process_event(struct nexus_query_event *ev)
@@ -1952,6 +2048,9 @@ void nexus_query_process_event(struct nexus_query_event *ev)
 			       || ev->opcode == B_ENTRY_MOVED);
 		if (dir_attr && recheck_budget > 0)
 			q_recheck_under(ql, dentry, ino, &recheck_budget);
+		if (dir_attr)
+			q_live_subwalk(ql, dentry,
+				       ev->opcode == B_ENTRY_MOVED);
 next:
 		revert_creds(old_cred);
 	}
