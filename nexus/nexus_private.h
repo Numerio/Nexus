@@ -78,6 +78,8 @@ enum {
 
 struct nexus_thread;
 
+#define NEXUS_TEAM_CONTACTS	16
+
 struct nexus_team {
 	struct hlist_node		node;
 	team_id					id;
@@ -113,6 +115,11 @@ struct nexus_team {
 	uint32_t				fork_ns;
 	/* Created a keyed namespace it holds until exit. */
 	bool					ns_created;
+	/* Teams that wrote to this team's ports: their ports stay reachable
+	 * for replies across namespaces. A small ring, oldest overwritten. */
+	spinlock_t				contact_lock;
+	pid_t					contacts[NEXUS_TEAM_CONTACTS];
+	unsigned int			contact_next;
 	bool					fork_elevated;
 	bool					fork_has_parent;
 

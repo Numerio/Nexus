@@ -478,11 +478,55 @@ static bool nexus_ns_visible(u32 team_ns, bool team_elevated, u32 obj_ns,
 	return access == PNS_OK;
 }
 
+static bool nexus_team_has_contact(struct nexus_team *team, pid_t id)
+{
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	if (id <= 0)
+		return false;
+	spin_lock_irqsave(&team->contact_lock, flags);
+	for (i = 0; i < NEXUS_TEAM_CONTACTS && !found; i++)
+		found = team->contacts[i] == id;
+	spin_unlock_irqrestore(&team->contact_lock, flags);
+	return found;
+}
+
+/* A team that writes to a port lets the port's owner reach its own ports,
+ * so a reply crosses the namespace edge the request came over. */
+static void nexus_port_note_contact(struct nexus_port *port,
+	struct nexus_team *writer)
+{
+	struct nexus_team *owner;
+	unsigned long flags;
+	int i;
+
+	if (READ_ONCE(port->ns_id) == READ_ONCE(writer->ns_id))
+		return;
+	owner = nexus_find_team(READ_ONCE(port->team_id));
+	if (owner == NULL)
+		return;
+	spin_lock_irqsave(&owner->contact_lock, flags);
+	for (i = 0; i < NEXUS_TEAM_CONTACTS; i++) {
+		if (owner->contacts[i] == writer->id)
+			break;
+	}
+	if (i == NEXUS_TEAM_CONTACTS) {
+		owner->contacts[owner->contact_next] = writer->id;
+		owner->contact_next = (owner->contact_next + 1)
+			% NEXUS_TEAM_CONTACTS;
+	}
+	spin_unlock_irqrestore(&owner->contact_lock, flags);
+	nexus_team_put(owner);
+}
+
 static bool nexus_port_visible(struct nexus_port *port,
 	struct nexus_team *team)
 {
 	return nexus_ns_visible(READ_ONCE(team->ns_id), team->elevated,
-		port->ns_id, port->elevated, port->svc_depth);
+			port->ns_id, port->elevated, port->svc_depth)
+		|| nexus_team_has_contact(team, READ_ONCE(port->team_id));
 }
 
 /* For the area module: namespace of the team owning tgid (0 when it has
@@ -1970,6 +2014,8 @@ long nexus_port_io_write(struct nexus_team *team, unsigned long arg)
 	else {
 		data.ret = nexus_port_write(port, data.code, data.buffer,
 			data.size, data.flags, data.timeout);
+		if (data.ret == B_OK)
+			nexus_port_note_contact(port, team);
 		nexus_port_put(port);
 	}
 
@@ -1994,6 +2040,8 @@ static long nexus_port_io_write_fds(struct nexus_team *team, unsigned long arg)
 		data.ret = _nexus_port_write(port, data.code, data.buffer,
 			data.size, data.fds, data.fd_count, data.flags, data.timeout,
 			true);
+		if (data.ret == B_OK)
+			nexus_port_note_contact(port, team);
 		nexus_port_put(port);
 	}
 
@@ -2089,6 +2137,8 @@ long nexus_port_io_write_caps(struct nexus_team *team, unsigned long arg)
 		data.ret = nexus_port_write_with_caps(port, data.code,
 			data.buffer, data.size, data.caps, data.caps_count,
 			data.flags, data.timeout);
+		if (data.ret == B_OK)
+			nexus_port_note_contact(port, team);
 		nexus_port_put(port);
 	}
 

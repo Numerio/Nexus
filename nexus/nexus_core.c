@@ -489,6 +489,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 	team->open_count = 1;
 	kref_init(&team->ref_count);
 	mutex_init(&team->lock);
+	spin_lock_init(&team->contact_lock);
 	team->ports = RB_ROOT;
 	team->threads = RB_ROOT;
 	nexus_team_stash_parent(team, parent_tgid);
