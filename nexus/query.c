@@ -1089,6 +1089,8 @@ static int q_read_attr(struct query_ctx *ctx, struct dentry *dentry,
 		len = vfs_getxattr(ctx->idmap, dentry, xname, NULL, 0);
 		if (len < 0)
 			return (int)len;
+		if (len < 4)
+			return -ENODATA;
 		buf = kvmalloc((size_t)len, GFP_KERNEL_ACCOUNT);
 		if (!buf)
 			return -ENOMEM;
