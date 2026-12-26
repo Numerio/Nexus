@@ -1302,6 +1302,8 @@ static bool nexus_is_port_cmd(unsigned int cmd)
 	case NEXUS_NS_CREATE:
 	case NEXUS_NS_JOIN:
 	case NEXUS_NS_TEAM_INFO:
+	case NEXUS_NS_TEAM_INFO2:
+	case NEXUS_PORT_SET_VISIBLE:
 		return true;
 	default:
 		return false;
@@ -1470,6 +1472,8 @@ static long nexus_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case NEXUS_NS_CREATE:
 	case NEXUS_NS_JOIN:
 	case NEXUS_NS_TEAM_INFO:
+	case NEXUS_NS_TEAM_INFO2:
+	case NEXUS_PORT_SET_VISIBLE:
 		mutex_unlock(&team->lock);
 		return nexus_port_dispatch(team, cmd, arg);
 
