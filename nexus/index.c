@@ -3110,30 +3110,38 @@ struct idx_rebuild_all {
 	const struct path	*root;
 	const char		*uuid;
 	unsigned int		queued;
+	struct list_head	names;
 };
 
+struct idx_rebuild_name {
+	struct list_head	node;
+	char			name[256];
+};
+
+/* Only collects names: the dirty markers are created in the directory
+ * being read, so they are written after the listing ends. */
 static bool idx_rebuild_all_actor(struct dir_context *ctx, const char *dname,
 				  int namlen, loff_t off, u64 ino,
 				  unsigned int type)
 {
 	struct idx_rebuild_all *ra =
 		container_of(ctx, struct idx_rebuild_all, ctx);
-	char name[256];
-	char data[IDX_PATH_MAX];
+	struct idx_rebuild_name *n;
 
-	if (type != DT_REG || namlen <= 0 || namlen >= (int)sizeof(name))
+	if (type != DT_REG || namlen <= 0 || namlen >= (int)sizeof(n->name))
 		return true;
-	memcpy(name, dname, namlen);
-	name[namlen] = '\0';
-	if (str_has_suffix(name, IDX_DATA_SUFFIX)
-	    || str_has_suffix(name, ".jnl")
-	    || str_has_suffix(name, ".dirty"))
+	n = kmalloc(sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return false;
+	memcpy(n->name, dname, namlen);
+	n->name[namlen] = '\0';
+	if (str_has_suffix(n->name, IDX_DATA_SUFFIX)
+	    || str_has_suffix(n->name, ".jnl")
+	    || str_has_suffix(n->name, ".dirty")) {
+		kfree(n);
 		return true;
-	if (idx_build_data_path(ra->uuid, name, data, sizeof(data)))
-		return true;
-	(void)idx_store_dirty_set(data);
-	if (idx_store_rebuild_queue(ra->root, name, data) == 0)
-		ra->queued++;
+	}
+	list_add_tail(&n->node, &ra->names);
 	return true;
 }
 
@@ -3196,10 +3204,28 @@ static void idx_rebuild_volume(struct inode *vol, const struct path *root)
 	ra->vol = vol;
 	ra->root = root;
 	ra->uuid = uuid;
+	INIT_LIST_HEAD(&ra->names);
 	f = idx_open_dir(dir);
 	if (!IS_ERR_OR_NULL(f)) {
 		(void)iterate_dir(f, &ra->ctx);
 		fput(f);
+	}
+	{
+		struct idx_rebuild_name *n, *tmp;
+		char *data = kmalloc(IDX_PATH_MAX, GFP_KERNEL);
+
+		list_for_each_entry_safe(n, tmp, &ra->names, node) {
+			if (data && !idx_build_data_path(uuid, n->name, data,
+							 IDX_PATH_MAX)) {
+				(void)idx_store_dirty_set(data);
+				if (idx_store_rebuild_queue(ra->root, n->name,
+							    data) == 0)
+					ra->queued++;
+			}
+			list_del(&n->node);
+			kfree(n);
+		}
+		kfree(data);
 	}
 	idx_store_creds_put(c, old);
 
