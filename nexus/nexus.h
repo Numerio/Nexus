@@ -20,10 +20,15 @@
 
 #ifdef __KERNEL__
 
+#include <linux/version.h>
 #include <linux/workqueue.h>
 
-/* Unbound default workqueue; system_unbound_wq exists on all kernels. */
+/* Unbound default workqueue: system_dfl_wq from 6.17 on. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+#define nexus_wq system_dfl_wq
+#else
 #define nexus_wq system_unbound_wq
+#endif
 
 #define B_OS_NAME_LENGTH 32
 
