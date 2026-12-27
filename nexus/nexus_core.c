@@ -451,13 +451,22 @@ static void nexus_team_stash_parent(struct nexus_team *team, pid_t parent_tgid)
 	team->fork_elevated = parent != NULL && parent->elevated;
 }
 
-/* Tgid of a task's real parent. */
+/* Tgid of the task's nearest ancestor that is a team, 0 when none is:
+ * processes that never open nexus (shells, su) pass their team's
+ * namespace on. Caller holds nexus_main_lock. */
 static pid_t nexus_parent_tgid(struct task_struct *task)
 {
-	pid_t tgid;
+	struct task_struct *p;
+	pid_t tgid = 0;
 
 	rcu_read_lock();
-	tgid = rcu_dereference(task->real_parent)->tgid;
+	for (p = rcu_dereference(task->real_parent); p->tgid > 1;
+			p = rcu_dereference(p->real_parent)) {
+		if (nexus_team_peek(p->tgid) != NULL) {
+			tgid = p->tgid;
+			break;
+		}
+	}
 	rcu_read_unlock();
 	return tgid;
 }
