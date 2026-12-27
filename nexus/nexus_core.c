@@ -55,6 +55,7 @@ EXPORT_SYMBOL(nexus_teams);
  * nexus_main_lock and this spinlock. Lookups need only the spinlock. */
 static DEFINE_IDR(nexus_teams_idr);
 static DEFINE_SPINLOCK(nexus_teams_lock);
+static atomic64_t nexus_team_serial = ATOMIC64_INIT(0);
 
 /* Global tid -> record index. A tid maps to its oldest retained record; a
  * later nexus_thread_init() for a mapped tid (a fork child opening its own
@@ -486,6 +487,7 @@ static struct nexus_team* nexus_team_init_for(pid_t tgid,
 		return NULL;
 
 	team->id = tgid;
+	team->serial = atomic64_inc_return(&nexus_team_serial);
 	team->open_count = 1;
 	kref_init(&team->ref_count);
 	mutex_init(&team->lock);

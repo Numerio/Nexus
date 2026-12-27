@@ -496,17 +496,17 @@ static bool nexus_ns_visible(u32 team_ns, bool team_elevated, u32 obj_ns,
 	return access == PNS_OK;
 }
 
-static bool nexus_team_has_contact(struct nexus_team *team, pid_t id)
+static bool nexus_team_has_contact(struct nexus_team *team, u64 serial)
 {
 	unsigned long flags;
 	bool found = false;
 	int i;
 
-	if (id <= 0)
+	if (serial == 0)
 		return false;
 	spin_lock_irqsave(&team->contact_lock, flags);
 	for (i = 0; i < NEXUS_TEAM_CONTACTS && !found; i++)
-		found = team->contacts[i] == id;
+		found = team->contacts[i] == serial;
 	spin_unlock_irqrestore(&team->contact_lock, flags);
 	return found;
 }
@@ -527,11 +527,11 @@ static void nexus_port_note_contact(struct nexus_port *port,
 		return;
 	spin_lock_irqsave(&owner->contact_lock, flags);
 	for (i = 0; i < NEXUS_TEAM_CONTACTS; i++) {
-		if (owner->contacts[i] == writer->id)
+		if (owner->contacts[i] == writer->serial)
 			break;
 	}
 	if (i == NEXUS_TEAM_CONTACTS) {
-		owner->contacts[owner->contact_next] = writer->id;
+		owner->contacts[owner->contact_next] = writer->serial;
 		owner->contact_next = (owner->contact_next + 1)
 			% NEXUS_TEAM_CONTACTS;
 	}
@@ -542,9 +542,9 @@ static void nexus_port_note_contact(struct nexus_port *port,
 static bool nexus_port_visible(struct nexus_port *port,
 	struct nexus_team *team)
 {
-	pid_t owner = READ_ONCE(port->team_id);
+	u64 owner = READ_ONCE(port->team_serial);
 
-	return owner == team->id
+	return owner == team->serial
 		|| nexus_ns_visible(READ_ONCE(team->ns_id), team->elevated,
 			port->ns_id, port->elevated, port->svc_depth)
 		|| nexus_team_has_contact(team, owner);
@@ -699,6 +699,7 @@ static void nexus_port_link_locked(struct nexus_port *port,
 	rb_insert_color(&port->node, &team->ports);
 	port->team = team;
 	team->nports++;
+	WRITE_ONCE(port->team_serial, team->serial);
 	WRITE_ONCE(port->team_id, team->id);
 }
 
@@ -715,6 +716,7 @@ static bool nexus_port_unlink_locked(struct nexus_port *port)
 	}
 	port->team = NULL;
 	WRITE_ONCE(port->team_id, -1);
+	WRITE_ONCE(port->team_serial, 0);
 	return was_linked;
 }
 

@@ -83,6 +83,8 @@ struct nexus_thread;
 struct nexus_team {
 	struct hlist_node		node;
 	team_id					id;
+	/* Unique for the boot, unlike id, which the pid space reuses. */
+	u64						serial;
 	/* open_count: /dev/nexus fds, guarded by nexus_main_lock.
 	 * ref_count: lifetime ref, table lookups and thread records; the
 	 * object is freed when it hits zero. */
@@ -118,7 +120,7 @@ struct nexus_team {
 	/* Teams that wrote to this team's ports: their ports stay reachable
 	 * for replies across namespaces. A small ring, oldest overwritten. */
 	spinlock_t				contact_lock;
-	pid_t					contacts[NEXUS_TEAM_CONTACTS];
+	u64						contacts[NEXUS_TEAM_CONTACTS];
 	unsigned int			contact_next;
 	bool					fork_elevated;
 	bool					fork_has_parent;
@@ -248,6 +250,8 @@ struct nexus_port {
 	/* Owner team id mirrored for atomic readers, -1 when unlinked.
 	 * Written under team->lock and lock, read with READ_ONCE. */
 	pid_t					team_id;
+	/* Owner team's serial, 0 when unlinked; same locking as team_id. */
+	u64						team_serial;
 	/* May take the port back after lending it out. */
 	pid_t					creator;
 	/* Creator uid charged for this port; see nexus_port_charge(). */
