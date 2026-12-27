@@ -202,6 +202,7 @@ struct nexus_buffer {
 	uid_t					sender;
 	gid_t					sender_group;
 	team_id					sender_team;
+	u64						sender_serial;
 
 	struct nexus_port_cap_kref*	caps;
 	int						cap_count;

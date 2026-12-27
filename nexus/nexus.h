@@ -344,6 +344,7 @@ struct nexus_ns_team_info2 {
 	uint32_t		parent_ns;
 	uint32_t		depth;
 	int32_t			ret;
+	uint64_t		serial;
 };
 
 struct nexus_port_set_visible {
@@ -367,6 +368,7 @@ struct nexus_port_read_caps {
 	uint32_t		sender_uid;	/* out: kernel-populated writer uid */
 	uint32_t		sender_gid;
 	int32_t			sender_team;
+	uint64_t		sender_serial;
 };
 
 struct nexus_port_get_info {
@@ -413,6 +415,7 @@ struct nexus_port_message_info {
 	uid_t		sender;
 	gid_t		sender_group;
 	pid_t		sender_team;
+	uint64_t	sender_serial;
 };
 
 struct nexus_port_info {

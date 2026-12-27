@@ -441,6 +441,7 @@ long nexus_ns_team_info2(struct nexus_team *caller, unsigned long arg)
 	data.elevated = 0;
 	data.parent_ns = 0;
 	data.depth = 0;
+	data.serial = 0;
 
 	target = nexus_find_team(data.id == 0 ? caller->id : data.id);
 	if (target == NULL) {
@@ -454,6 +455,7 @@ long nexus_ns_team_info2(struct nexus_team *caller, unsigned long arg)
 		nexus_pns_init_locked();
 		data.parent_ns = pns_parent(&nexus_pns_table, data.ns_id);
 		data.depth = pns_depth(&nexus_pns_table, data.ns_id);
+		data.serial = target->serial;
 		spin_unlock_irqrestore(&nexus_pns_lock, flags);
 		data.ret = B_OK;
 		nexus_team_put(target);
@@ -1398,6 +1400,18 @@ long nexus_port_read(struct nexus_port* port, int32_t* code, void* buffer,
 		timeout, false);
 }
 
+static u64 nexus_current_team_serial(void)
+{
+	struct nexus_team* team = nexus_find_team(task_tgid_nr(current));
+	u64 serial = 0;
+
+	if (team != NULL) {
+		serial = team->serial;
+		nexus_team_put(team);
+	}
+	return serial;
+}
+
 static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 	const void* buffer, size_t size, const int32_t __user* fds,
 	size_t fd_count, uint32_t flags, int64_t timeout, bool from_user)
@@ -1422,6 +1436,7 @@ static long _nexus_port_write(struct nexus_port* port, int32_t* msg_code,
 		buf->sender = from_kuid_munged(current_user_ns(), current_uid());
 		buf->sender_group = from_kgid_munged(current_user_ns(), current_gid());
 		buf->sender_team = task_tgid_nr(current);
+		buf->sender_serial = nexus_current_team_serial();
 	}
 
 	if (buffer != NULL) {
@@ -1581,6 +1596,7 @@ static long _nexus_port_write_with_caps(struct nexus_port* port,
 		buf->sender_group = from_kgid_munged(current_user_ns(),
 			current_gid());
 		buf->sender_team = task_tgid_nr(current);
+		buf->sender_serial = nexus_current_team_serial();
 	}
 
 	if (buffer != NULL && size > 0) {
@@ -1729,7 +1745,7 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 	struct nexus_port_cap_out __user* user_caps, size_t* caps_count_inout,
 	uint32_t flags, int64_t timeout,
 	uint32_t* out_sender_uid, uint32_t* out_sender_gid,
-	int32_t* out_sender_team)
+	int32_t* out_sender_team, uint64_t* out_sender_serial)
 {
 	struct nexus_buffer* buf = NULL;
 	struct nexus_port_cap_out* caps_out = NULL;
@@ -1820,6 +1836,8 @@ static long nexus_port_read_with_caps(struct nexus_port* port, int32_t* code,
 		*out_sender_gid = buf->sender_group;
 	if (out_sender_team != NULL)
 		*out_sender_team = buf->sender_team;
+	if (out_sender_serial != NULL)
+		*out_sender_serial = buf->sender_serial;
 
 	list_del(&buf->node);
 	port->read_count--;
@@ -1915,6 +1933,7 @@ long nexus_port_message_info(struct nexus_port* port,
 	message_info.sender = buf->sender;
 	message_info.sender_group = buf->sender_group;
 	message_info.sender_team = buf->sender_team;
+	message_info.sender_serial = buf->sender_serial;
 	mutex_unlock(&port->lock);
 
 	if (copy_to_user(info, &message_info, sizeof(*info)))
@@ -2182,13 +2201,15 @@ long nexus_port_io_read_caps(struct nexus_team *team, unsigned long arg)
 	data.sender_uid = (uint32_t)-1;
 	data.sender_gid = (uint32_t)-1;
 	data.sender_team = -1;
+	data.sender_serial = 0;
 	if (port == NULL)
 		data.ret = B_BAD_PORT_ID;
 	else {
 		data.ret = nexus_port_read_with_caps(port, data.code,
 			data.buffer, &data.size, data.caps, &data.caps_count,
 			data.flags, data.timeout,
-			&data.sender_uid, &data.sender_gid, &data.sender_team);
+			&data.sender_uid, &data.sender_gid, &data.sender_team,
+			&data.sender_serial);
 		nexus_port_put(port);
 	}
 
