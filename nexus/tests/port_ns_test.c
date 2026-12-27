@@ -192,6 +192,35 @@ creator_hold(void)
 }
 
 
+static void
+user_rule(void)
+{
+	u32 me, other, sess, cell;
+
+	pns_table_init(&table);
+	CHECK(pns_uid_ns(&table, 1000, &me) == PNS_OK);
+	CHECK(pns_uid_ns(&table, 1001, &other) == PNS_OK);
+	/* root makes the session; the user's first join names its user */
+	CHECK(pns_create_session(&table, 0, 9, 0, 0, &sess) == PNS_OK);
+	CHECK(pns_gate_edge(&table, sess, 0, me) == PNS_GATE_HIDDEN);
+	CHECK(pns_join(&table, sess, 9, 0, 0) == PNS_OK);
+	CHECK(pns_gate_edge(&table, sess, 0, me) == PNS_GATE_HIDDEN);
+	CHECK(pns_join(&table, sess, 9, 1000, 0) == PNS_OK);
+	CHECK(pns_gate_edge(&table, sess, 0, me) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, sess, 0, other) == PNS_GATE_HIDDEN);
+	/* a later uid does not take it over */
+	CHECK(pns_join(&table, sess, 9, 1001, 0) == PNS_OK);
+	CHECK(pns_gate_edge(&table, sess, 0, other) == PNS_GATE_HIDDEN);
+	/* a cell the user makes inside the session */
+	CHECK(pns_create_session(&table, 1000, 10, sess, sess, &cell)
+		== PNS_OK);
+	CHECK(pns_gate_edge(&table, cell, 0, me) == PNS_GATE_VISIBLE);
+	CHECK(pns_gate_edge(&table, cell, 0, other) == PNS_GATE_HIDDEN);
+	/* the session itself still cannot see the uid namespace */
+	CHECK(pns_gate_edge(&table, me, 0, sess) == PNS_GATE_HIDDEN);
+}
+
+
 int
 main(void)
 {
@@ -227,6 +256,7 @@ main(void)
 	lifecycle();
 	creator();
 	creator_hold();
+	user_rule();
 
 	printf(failures ? "port_ns: %d failures\n" : "port_ns: ok\n", failures);
 	return failures != 0;

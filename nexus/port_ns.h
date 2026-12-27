@@ -18,15 +18,17 @@
  * where the exposed services (registrar) live.
  *
  * Namespaces form a tree (parent 0 = the root, which holds ports of teams
- * with no namespace). A team sees only ports of its own namespace, plus
- * ports of an ancestor namespace flagged service-visible for at least the
- * number of edges between them; that path still honours elevation. Sibling
- * and descendant namespaces are never visible, except that the namespace
- * a keyed namespace was created from (creator_ns) sees it and, walking
- * up through keyed ancestors, every namespace below its own. A namespace is joined only
- * from its own namespace or its direct parent. A keyed namespace is freed
- * when its creator team is gone, its last team leaves and it has no child
- * namespaces.
+ * with no namespace). A team sees its own ports, ports of its own
+ * namespace, and ports of an ancestor namespace flagged service-visible for
+ * at least the number of edges between them; a flagged port serves plain
+ * callers even when elevated. Sibling and descendant namespaces are hidden,
+ * except that two namespaces see down through keyed namespaces, up to but
+ * excluding their own: the one a keyed namespace was created from
+ * (creator_ns), and the uid namespace of the user it belongs to (its
+ * creator's uid, or for one root made, the first other uid to join). A
+ * namespace is joined only from its own namespace or its direct parent. A
+ * keyed namespace is freed when its creator team is gone, its last team
+ * leaves and it has no child namespaces.
  */
 
 #ifndef _NEXUS_PORT_NS_H
@@ -52,6 +54,7 @@ typedef uint64_t u64;
 #define PNS_SLOT_BITS		13
 #define PNS_SLOT_MASK		((1u << PNS_SLOT_BITS) - 1)
 #define PNS_MAX_DEPTH		8
+#define PNS_NO_USER		0xffffffffu
 /* Per creating uid (uid 0 exempt, it is the broker) and per parent. */
 #define PNS_QUOTA_UID		64
 #define PNS_QUOTA_PARENT	256
@@ -66,6 +69,7 @@ struct pns_namespace {
 	u32	depth;		/* 1 = child of the root */
 	u32	creator_ns;	/* namespace of the creating team */
 	u32	creator_team;	/* creating team id, 0 once it is gone */
+	u32	user_uid;	/* user it belongs to, PNS_NO_USER if none yet */
 	u32	teams;		/* teams currently placed here */
 	u32	children;	/* live child namespaces */
 	u32	gen;		/* bumped each time the slot is freed */

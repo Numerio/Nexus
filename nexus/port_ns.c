@@ -82,6 +82,7 @@ pns_alloc_slot(struct pns_table* table, u32 uid, u64 key, u32 parent,
 	table->slots[i].id = (table->slots[i].gen << PNS_SLOT_BITS) | (i + 1);
 	table->slots[i].creator_ns = creator_ns;
 	table->slots[i].creator_team = 0;
+	table->slots[i].user_uid = uid != 0 ? uid : PNS_NO_USER;
 	table->slots[i].teams = 0;
 	table->slots[i].children = 0;
 	table->slots[i].owner_uid = uid;
@@ -218,6 +219,8 @@ pns_join(struct pns_table* table, u32 id, u64 key, u32 uid, u32 caller_ns)
 	} else {
 		if (key != ns->key)
 			return PNS_ERR_DENIED;
+		if (ns->user_uid == PNS_NO_USER && uid != 0)
+			ns->user_uid = uid;
 	}
 	return PNS_OK;
 }
@@ -263,6 +266,7 @@ int
 pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth, u32 team_ns)
 {
 	struct pns_namespace* ns;
+	struct pns_namespace* team;
 	u32 cur = team_ns, d;
 
 	if (port_ns == team_ns)
@@ -273,14 +277,19 @@ pns_gate_edge(struct pns_table* table, u32 port_ns, u32 svc_depth, u32 team_ns)
 			return PNS_GATE_VISIBLE;
 	}
 
-	/* Creator rule: the creating namespace sees down through keyed
-	 * namespaces, up to but excluding its own. */
+	/* Creator and user rules: the creating namespace, and the uid
+	 * namespace of the user it belongs to, see down through keyed
+	 * namespaces, up to but excluding their own. */
+	team = pns_lookup(table, team_ns);
 	cur = port_ns;
 	for (d = 0; d < PNS_MAX_DEPTH && cur != team_ns; d++) {
 		ns = pns_lookup(table, cur);
 		if (ns == NULL || ns->key == 0)
 			break;
 		if (ns->creator_ns == team_ns)
+			return PNS_GATE_VISIBLE;
+		if (team != NULL && team->key == 0
+				&& ns->user_uid == team->owner_uid)
 			return PNS_GATE_VISIBLE;
 		cur = ns->parent;
 	}
