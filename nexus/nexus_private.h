@@ -39,7 +39,7 @@ enum {
  * stop them, and restart the ioctl after any signal (re-entry is safe). */
 #define NEXUS_WAIT_PARK	(TASK_INTERRUPTIBLE)
 
-#define B_NAME_NOT_FOUND -2147454966
+#define B_NAME_NOT_FOUND (-2147483647 - 1 + 9)
 
 #define B_READ_AREA			0x001
 #define B_WRITE_AREA		0x002
