@@ -31,6 +31,8 @@
 #define B_DEVICE_UNMOUNTED      7
 /* B_QUERY_UPDATE only: results lost, the client must re-run the query. */
 #define B_QUERY_INVALIDATED     0x51494e56
+/* Messages to this handler were lost: rescan what it watches. */
+#define B_WATCH_OVERFLOWED      0x4e4d4f56
 
 #define B_STAT_INTERIM_UPDATE 0x1000
 #define B_ATTR_REMOVED		2

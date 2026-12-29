@@ -1229,11 +1229,10 @@ static long nexus_port_wait_writable(struct nexus_port *port, uint32_t flags,
 	nexus_port_deadline_init(&dl, flags, timeout);
 
 	while (!nexus_port_has_room(port, bytes, caps)) {
+		/* Never slept, so no wakeup to pass on. */
 		if (!(flags & B_ABSOLUTE_TIMEOUT)
-				&& (flags & B_RELATIVE_TIMEOUT) && timeout <= 0) {
-			err = B_WOULD_BLOCK;
-			goto fail;
-		}
+				&& (flags & B_RELATIVE_TIMEOUT) && timeout <= 0)
+			return B_WOULD_BLOCK;
 
 		left = 0;
 		if (dl.timed) {
@@ -1735,6 +1734,28 @@ status_t nexus_write_port_with_caps(uint32_t id, int32_t code,
 	return ret;
 }
 EXPORT_SYMBOL(nexus_write_port_with_caps);
+
+/* entry->func runs, under the wait queue lock, whenever a message leaves
+ * port id or the port closes. The port stays referenced until
+ * nexus_port_unwatch_room(). NULL when the port is gone. */
+struct nexus_port *nexus_port_watch_room(uint32_t id,
+	struct wait_queue_entry *entry)
+{
+	struct nexus_port *port = nexus_port_lookup(id);
+
+	if (port != NULL)
+		add_wait_queue(&port->buffer_write, entry);
+	return port;
+}
+EXPORT_SYMBOL(nexus_port_watch_room);
+
+void nexus_port_unwatch_room(struct nexus_port *port,
+	struct wait_queue_entry *entry)
+{
+	remove_wait_queue(&port->buffer_write, entry);
+	nexus_port_put(port);
+}
+EXPORT_SYMBOL(nexus_port_unwatch_room);
 
 
 /* The message stays queued until every copy to the caller succeeded, so

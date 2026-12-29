@@ -27,6 +27,7 @@ extern struct hlist_head nexus_teams;
 #include "node_monitor.h"
 #include "nexus.h"
 #include "nexus_private.h"
+#include "errors.h"
 #include "vref.h"
 #include "query.h"
 #include "nexus_vfs_compat.h"
@@ -226,13 +227,14 @@ static bool nm_vref_cap_op(int32_t id, void *data)
 }
 
 /* The receiver gets its slots through the port, keyed, or not at all. */
-static void nm_send_with_caps(port_id port, int32_t code, const char *buffer,
-	size_t size)
+static status_t nm_send_with_caps(port_id port, int32_t code,
+	const char *buffer, size_t size)
 {
 	struct nm_caps c = { .count = 0 };
 
 	nm_walk_vref_ids_in_kmsg(buffer, size, nm_vref_cap_op, &c);
-	nexus_write_port_with_caps(port, code, buffer, size, c.caps, c.count);
+	return nexus_write_port_with_caps(port, code, buffer, size, c.caps,
+		c.count);
 }
 
 struct nexus_listener {
@@ -469,10 +471,13 @@ static inline uint32_t hash_dev_ino(dev_t dev, ino_t ino)
 	return hash_32((uint32_t)dev ^ (uint32_t)(ino >> 32) ^ (uint32_t)ino, MARK_HASH_BITS);
 }
 
+struct nm_port_budget;
+
 struct deferred_notification {
 	struct list_head list;
 	port_id port;
 	uint32_t token;
+	struct nm_port_budget *budget;
 	/* Listener-cred delivery check, run on the worker. cred holds a
 	 * ref; dir/node hold dentry refs when the kind needs them. */
 	const struct cred *cred;
@@ -501,11 +506,70 @@ static void nm_notif_release(struct deferred_notification *notif)
 // or a full receiver port.
 static LIST_HEAD(nm_dispatch_queue);
 static DEFINE_SPINLOCK(nm_dispatch_lock);
-static unsigned int nm_dispatch_depth;
-// Cap on outstanding notifications. Past this, new ones are dropped at queue
-// time. Tracker treats a missed event as "lost some, rescan if you care",
-// which beats a runaway queue and OOM.
-#define NM_DISPATCH_MAX_DEPTH 2048
+
+/* Notifications not yet written to their port, queued or held, counted per
+ * port from queue time. A port past NM_PORT_PENDING_MAX loses its new ones
+ * and its handlers get B_WATCH_OVERFLOWED. Past NM_PENDING_MAX for all ports
+ * together, only ports holding more than NM_PORT_FAIR lose theirs, so ports
+ * that are never read cannot cut off the others. Under nm_dispatch_lock. */
+struct nm_port_budget {
+	struct hlist_node	hash;
+	port_id				port;
+	unsigned int		pending;
+};
+#define NM_PORT_PENDING_MAX	16384
+#define NM_PENDING_MAX		32768
+#define NM_PORT_FAIR		1024
+static DEFINE_HASHTABLE(nm_budgets, 6);
+static unsigned int nm_pending;
+
+/* Caller holds nm_dispatch_lock. */
+static struct nm_port_budget *nm_budget_charge(port_id port)
+{
+	struct nm_port_budget *b;
+
+	hash_for_each_possible(nm_budgets, b, hash, port) {
+		if (b->port == port)
+			goto found;
+	}
+	b = kmalloc(sizeof(*b), GFP_ATOMIC);
+	if (b == NULL)
+		return NULL;
+	b->port = port;
+	b->pending = 0;
+	hash_add(nm_budgets, &b->hash, port);
+found:
+	if (b->pending >= NM_PORT_PENDING_MAX
+			|| (nm_pending >= NM_PENDING_MAX
+				&& b->pending >= NM_PORT_FAIR))
+		return NULL;
+	b->pending++;
+	nm_pending++;
+	return b;
+}
+
+static void nm_budget_release(struct nm_port_budget *b)
+{
+	unsigned long flags;
+
+	if (b == NULL)
+		return;
+	spin_lock_irqsave(&nm_dispatch_lock, flags);
+	nm_pending--;
+	if (--b->pending == 0) {
+		hash_del(&b->hash);
+		kfree(b);
+	}
+	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+}
+
+/* Handlers whose notification the budget dropped, for the worker. */
+struct nm_lost {
+	struct list_head list;
+	port_id port;
+	uint32_t token;
+};
+static LIST_HEAD(nm_lost_queue);
 static struct workqueue_struct *nm_dispatch_wq;
 static void nm_dispatch_work(struct work_struct *w);
 static DECLARE_WORK(nm_dispatch_work_item, nm_dispatch_work);
@@ -537,6 +601,7 @@ static void queue_notification_checked(struct kmsg_builder *msg,
 
 	notif->port = port;
 	notif->token = token;
+	notif->budget = NULL;
 	notif->size = msg->size;
 	notif->cred = NULL;
 	notif->idmap = idmap;
@@ -560,19 +625,39 @@ static void queue_notification_checked(struct kmsg_builder *msg,
 		nm_vref_acquire_op, NULL);
 
 	spin_lock_irqsave(&nm_dispatch_lock, flags);
-	over_cap = nm_dispatch_depth >= NM_DISPATCH_MAX_DEPTH;
-	if (!over_cap) {
+	notif->budget = nm_budget_charge(port);
+	over_cap = notif->budget == NULL;
+	if (!over_cap)
 		list_add_tail(&notif->list, &nm_dispatch_queue);
-		nm_dispatch_depth++;
-	}
 	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
 
 	if (over_cap) {
+		struct nm_lost *lost;
+		bool recorded = false;
+
+		spin_lock_irqsave(&nm_dispatch_lock, flags);
+		list_for_each_entry(lost, &nm_lost_queue, list) {
+			if (lost->port == port && lost->token == token) {
+				recorded = true;
+				break;
+			}
+		}
+		if (!recorded) {
+			lost = kmalloc(sizeof(*lost), GFP_ATOMIC);
+			if (lost != NULL) {
+				lost->port = port;
+				lost->token = token;
+				list_add_tail(&lost->list, &nm_lost_queue);
+				recorded = true;
+			}
+		}
+		spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+
 		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
 			nm_vref_drop_op, NULL);
 		nm_notif_release(notif);
-		nm_warn("dispatch queue full (>%u); dropping notification\n",
-			NM_DISPATCH_MAX_DEPTH);
+		if (!recorded)
+			nm_warn("port %d: notification lost\n", port);
 	}
 }
 
@@ -667,11 +752,269 @@ static void nm_queue_query_event(u32 opcode, dev_t device,
 	send_queued_notifications();
 }
 
+/* A port that was full when written to. Its messages wait here, in order,
+ * and go out when a read makes room; the port's wait queue wakes the worker.
+ * Once the port's budget drops one, the rest are dropped too and every
+ * handler that lost one is sent a single B_WATCH_OVERFLOWED. Only the
+ * dispatch worker, which never runs twice at once, and module exit after it
+ * touch receivers. */
+struct nm_receiver {
+	struct hlist_node		hash;
+	port_id					port;
+	struct nexus_port		*watched;
+	struct wait_queue_entry	room;
+	struct list_head		waiting;
+	unsigned int			count;
+	uint32_t				*lost;
+	unsigned int			lost_count;
+	unsigned int			lost_capacity;
+};
+
+static DEFINE_HASHTABLE(nm_receivers, 6);
+
+/* Drops the vref refs the message holds, returns its budget and frees it. */
+static void nm_notif_done(struct deferred_notification *notif)
+{
+	nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
+		nm_vref_drop_op, NULL);
+	nm_budget_release(notif->budget);
+	nm_notif_release(notif);
+}
+
+static int nm_room_wake(struct wait_queue_entry *entry, unsigned int mode,
+	int sync, void *key)
+{
+	send_queued_notifications();
+	return 0;
+}
+
+static struct nm_receiver *nm_receiver_find(port_id port)
+{
+	struct nm_receiver *r;
+
+	hash_for_each_possible(nm_receivers, r, hash, port) {
+		if (r->port == port)
+			return r;
+	}
+	return NULL;
+}
+
+static struct nm_receiver *nm_receiver_create(port_id port)
+{
+	struct nm_receiver *r = kzalloc(sizeof(*r), GFP_KERNEL);
+
+	if (r == NULL)
+		return NULL;
+	r->port = port;
+	INIT_LIST_HEAD(&r->waiting);
+	init_waitqueue_func_entry(&r->room, nm_room_wake);
+	r->watched = nexus_port_watch_room(port, &r->room);
+	if (r->watched == NULL) {
+		kfree(r);
+		return NULL;
+	}
+	hash_add(nm_receivers, &r->hash, port);
+	return r;
+}
+
+static void nm_receiver_drop_waiting(struct nm_receiver *r)
+{
+	struct deferred_notification *notif, *tnotif;
+
+	list_for_each_entry_safe(notif, tnotif, &r->waiting, list) {
+		list_del(&notif->list);
+		nm_notif_done(notif);
+	}
+	r->count = 0;
+}
+
+static void nm_receiver_free(struct nm_receiver *r)
+{
+	hash_del(&r->hash);
+	nexus_port_unwatch_room(r->watched, &r->room);
+	nm_receiver_drop_waiting(r);
+	kfree(r->lost);
+	kfree(r);
+}
+
+static void nm_receiver_lose(struct nm_receiver *r, uint32_t token)
+{
+	uint32_t *grown;
+	unsigned int i;
+
+	for (i = 0; i < r->lost_count; i++) {
+		if (r->lost[i] == token)
+			return;
+	}
+	if (r->lost_count == r->lost_capacity) {
+		grown = krealloc_array(r->lost, r->lost_capacity + 8,
+			sizeof(*grown), GFP_KERNEL);
+		if (grown == NULL) {
+			nm_warn("port %d: handler %u not told of lost "
+				"notifications\n", r->port, token);
+			return;
+		}
+		r->lost = grown;
+		r->lost_capacity += 8;
+	}
+	r->lost[r->lost_count++] = token;
+}
+
+/* Over the limit the queue is worthless: the handlers rescan anyway. */
+static void nm_receiver_overflow(struct nm_receiver *r)
+{
+	struct deferred_notification *notif;
+
+	list_for_each_entry(notif, &r->waiting, list)
+		nm_receiver_lose(r, notif->token);
+	nm_receiver_drop_waiting(r);
+}
+
+static void nm_receiver_hold(struct nm_receiver *r,
+	struct deferred_notification *notif)
+{
+	if (r->lost_count > 0) {
+		nm_receiver_overflow(r);
+		nm_receiver_lose(r, notif->token);
+		nm_notif_done(notif);
+		return;
+	}
+
+	/* The delivery check is done; waiting must not pin the dentries. */
+	if (notif->check_dir != NULL)
+		dput(notif->check_dir);
+	if (notif->check_node != NULL)
+		dput(notif->check_node);
+	notif->check_dir = NULL;
+	notif->check_node = NULL;
+	notif->check_kind = NM_CHK_NONE;
+
+	list_add_tail(&notif->list, &r->waiting);
+	r->count++;
+}
+
+static status_t nm_send_overflowed(port_id port, uint32_t token)
+{
+	struct kmsg_builder msg;
+	char buf[KMSG_BUFFER_SIZE];
+
+	kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
+	kmsg_add_int32(&msg, "opcode", B_WATCH_OVERFLOWED);
+	kmsg_finalize(&msg, port, token);
+	return nexus_write_port_with_caps(port, B_NODE_MONITOR, msg.buffer,
+		msg.size, NULL, 0);
+}
+
+/* Sends what the receiver holds until its port is full again. Frees it once
+ * it is empty or its port is gone. */
+static void nm_receiver_drain(struct nm_receiver *r)
+{
+	struct deferred_notification *notif;
+	status_t status;
+
+	while ((notif = list_first_entry_or_null(&r->waiting,
+			struct deferred_notification, list)) != NULL) {
+		status = nm_send_with_caps(r->port, B_NODE_MONITOR,
+			notif->buffer, notif->size);
+		if (status == B_WOULD_BLOCK)
+			return;
+		if (status == B_BAD_PORT_ID)
+			goto gone;
+		list_del(&notif->list);
+		r->count--;
+		if (status != B_OK)
+			nm_receiver_lose(r, notif->token);
+		nm_notif_done(notif);
+	}
+
+	while (r->lost_count > 0) {
+		status = nm_send_overflowed(r->port,
+			r->lost[r->lost_count - 1]);
+		if (status == B_WOULD_BLOCK)
+			return;
+		if (status == B_BAD_PORT_ID)
+			goto gone;
+		r->lost_count--;
+	}
+
+gone:
+	nm_receiver_free(r);
+}
+
+static void nm_deliver(struct deferred_notification *notif)
+{
+	struct nm_receiver *r = nm_receiver_find(notif->port);
+
+	if (r == NULL) {
+		status_t status = nm_send_with_caps(notif->port,
+			B_NODE_MONITOR, notif->buffer, notif->size);
+
+		if (status == B_OK || status == B_BAD_PORT_ID) {
+#if NEXUS_NM_DEBUG
+			atomic_inc(&stat_messages);
+#endif
+			nm_notif_done(notif);
+			return;
+		}
+		r = nm_receiver_create(notif->port);
+		if (r == NULL) {
+			nm_warn("port %d: notification lost\n", notif->port);
+			nm_notif_done(notif);
+			return;
+		}
+		if (status != B_WOULD_BLOCK) {
+			nm_receiver_lose(r, notif->token);
+			nm_notif_done(notif);
+			nm_receiver_drain(r);
+			return;
+		}
+		nm_receiver_hold(r, notif);
+		/* A read may have made room before the watch was in place. */
+		nm_receiver_drain(r);
+		return;
+	}
+	nm_receiver_hold(r, notif);
+}
+
+/* Tells @token on @port it lost a message: everything held for the port is
+ * dropped too, and the overflow goes out after. */
+static void nm_port_lost(port_id port, uint32_t token)
+{
+	struct nm_receiver *r = nm_receiver_find(port);
+
+	if (r == NULL)
+		r = nm_receiver_create(port);
+	if (r == NULL)
+		return;
+	nm_receiver_overflow(r);
+	nm_receiver_lose(r, token);
+}
+
+static void nm_dispatch_lost(void)
+{
+	struct nm_lost *lost, *tmp;
+	unsigned long flags;
+	LIST_HEAD(todo);
+
+	spin_lock_irqsave(&nm_dispatch_lock, flags);
+	list_splice_init(&nm_lost_queue, &todo);
+	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+
+	list_for_each_entry_safe(lost, tmp, &todo, list) {
+		nm_port_lost(lost->port, lost->token);
+		list_del(&lost->list);
+		kfree(lost);
+	}
+}
+
 static void nm_dispatch_work(struct work_struct *w)
 {
 	struct deferred_notification *notif;
 	struct nm_query_item *qitem;
+	struct nm_receiver *r;
+	struct hlist_node *tmp;
 	unsigned long flags;
+	int bucket;
 
 	(void)w;
 
@@ -679,30 +1022,23 @@ static void nm_dispatch_work(struct work_struct *w)
 		spin_lock_irqsave(&nm_dispatch_lock, flags);
 		notif = list_first_entry_or_null(&nm_dispatch_queue,
 			struct deferred_notification, list);
-		if (notif) {
+		if (notif)
 			list_del(&notif->list);
-			nm_dispatch_depth--;
-		}
 		spin_unlock_irqrestore(&nm_dispatch_lock, flags);
 		if (!notif)
 			break;
 
 		if (!nm_dispatch_check(notif)) {
-			nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-				nm_vref_drop_op, NULL);
-			nm_notif_release(notif);
+			nm_notif_done(notif);
 			continue;
 		}
 
-		nm_send_with_caps(notif->port, B_NODE_MONITOR,
-			notif->buffer, notif->size);
-#if NEXUS_NM_DEBUG
-		atomic_inc(&stat_messages);
-#endif
-		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-			nm_vref_drop_op, NULL);
-		nm_notif_release(notif);
+		nm_deliver(notif);
 	}
+
+	nm_dispatch_lost();
+	hash_for_each_safe(nm_receivers, bucket, tmp, r, hash)
+		nm_receiver_drain(r);
 
 	for (;;) {
 		spin_lock_irqsave(&nm_dispatch_lock, flags);
@@ -724,8 +1060,10 @@ static void nm_dispatch_work(struct work_struct *w)
 
 static void send_queued_notifications(void)
 {
-	if (nm_dispatch_wq)
-		queue_work(nm_dispatch_wq, &nm_dispatch_work_item);
+	struct workqueue_struct *wq = READ_ONCE(nm_dispatch_wq);
+
+	if (wq)
+		queue_work(wq, &nm_dispatch_work_item);
 }
 
 static void nm_tagalong_rehome_queue(struct nexus_mark *mark,
@@ -4405,7 +4743,12 @@ static void __exit nexus_node_monitor_exit(void)
 	struct pending_move *pm, *tmp;
 	struct workqueue_struct *wq;
 	struct deferred_notification *notif, *tnotif;
+	struct nm_receiver *r;
+	struct hlist_node *rtmp;
+	LIST_HEAD(ndrain);
+	LIST_HEAD(ldrain);
 	unsigned long flags;
+	int bucket;
 	LIST_HEAD(qdrain);
 
 	nm_info("unloading\n");
@@ -4440,23 +4783,37 @@ static void __exit nexus_node_monitor_exit(void)
 	// Stop new enqueues first (the NULL check in send_queued_notifications
 	// guards on this pointer) so no callback races a freed workqueue.
 	wq = nm_dispatch_wq;
-	nm_dispatch_wq = NULL;
+	WRITE_ONCE(nm_dispatch_wq, NULL);
+	if (wq)
+		flush_workqueue(wq);
+	/* Unwatching waits out a room wake in progress, which may still queue
+	 * the work, so the last flush comes after. */
+	hash_for_each_safe(nm_receivers, bucket, rtmp, r, hash)
+		nm_receiver_free(r);
 	if (wq) {
 		flush_workqueue(wq);
 		destroy_workqueue(wq);
 	}
 
 	spin_lock_irqsave(&nm_dispatch_lock, flags);
-	list_for_each_entry_safe(notif, tnotif, &nm_dispatch_queue, list) {
-		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-			nm_vref_drop_op, NULL);
-		list_del(&notif->list);
-		kfree(notif);
-	}
+	list_splice_init(&nm_dispatch_queue, &ndrain);
+	list_splice_init(&nm_lost_queue, &ldrain);
 	/* dput/iput may sleep: detach under the lock, drop after it. */
 	list_splice_init(&nm_query_queue, &qdrain);
 	nm_query_depth = 0;
 	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+	list_for_each_entry_safe(notif, tnotif, &ndrain, list) {
+		list_del(&notif->list);
+		nm_notif_done(notif);
+	}
+	{
+		struct nm_lost *lost, *tlost;
+
+		list_for_each_entry_safe(lost, tlost, &ldrain, list) {
+			list_del(&lost->list);
+			kfree(lost);
+		}
+	}
 	{
 		struct nm_query_item *qitem, *tqitem;
 
