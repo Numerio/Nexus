@@ -109,7 +109,7 @@ static int idx_unlink_abs(const char *path)
 			return -ENAMETOOLONG;
 		memcpy(dir, path, dlen);
 		dir[dlen] = '\0';
-		ret = kern_path(dir, LOOKUP_DIRECTORY, &parent_path);
+		ret = idx_store_path(dir, LOOKUP_DIRECTORY, &parent_path);
 	}
 	if (ret)
 		return (ret == -ENOENT) ? 0 : ret;
@@ -164,7 +164,7 @@ static int idx_dirty_set_op(const char *data_path)
 	uuid_dir[slash - dirty_path] = '\0';
 	snprintf(fname, sizeof(fname), "%s", slash + 1);
 
-	ret = kern_path(uuid_dir, LOOKUP_DIRECTORY, &parent_path);
+	ret = idx_store_path(uuid_dir, LOOKUP_DIRECTORY, &parent_path);
 	if (ret)
 		return ret;
 
@@ -208,7 +208,7 @@ int idx_store_dirty_exists(const char *data_path)
 			       dirty_path, sizeof(dirty_path));
 	if (ret)
 		return 0;
-	ret = kern_path(dirty_path, 0, &p);
+	ret = idx_store_path(dirty_path, 0, &p);
 	if (ret)
 		return 0;
 	path_put(&p);
@@ -222,6 +222,8 @@ struct idx_rebuild_work {
 	struct list_head	 node;
 	bool			 stop;
 	struct inode		*vol_root;	/* s_root, igrab'd */
+	u64			 vol_subvol;
+	bool			 vol_subvol_ok;
 	struct path		 root;		/* volume root, path_get'd */
 	void			*lk;		/* index.c lock ref */
 	char			 index_name[256];
@@ -295,7 +297,9 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 		return true;
 	}
 	/* Another subvolume has its own index: the query walk covers it. */
-	if (!nexus_same_volume(inode, wi->rw->vol_root)) {
+	if (wi->rw->vol_subvol_ok ?
+	    !nexus_inode_in_subvol(inode, wi->rw->vol_subvol) :
+	    !nexus_same_volume(inode, wi->rw->vol_root)) {
 		dput(child);
 		return true;
 	}
@@ -566,12 +570,14 @@ int idx_store_rebuild_queue(const struct path *root, const char *index_name,
 		nexus_index_lock_put(lk);
 		return -ENOMEM;
 	}
-	rw->vol_root = igrab(root->dentry->d_sb->s_root->d_inode);
+	rw->vol_root = igrab(d_inode(root->dentry));
 	if (!rw->vol_root) {
 		kfree(rw);
 		nexus_index_lock_put(lk);
 		return -ENOENT;
 	}
+	rw->vol_subvol_ok = !nexus_inode_is_btrfs(rw->vol_root) ||
+		!nexus_inode_subvol(rw->vol_root, &rw->vol_subvol);
 	rw->root = *root;
 	path_get(&rw->root);
 	strscpy(rw->index_name, index_name, sizeof(rw->index_name));

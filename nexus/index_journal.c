@@ -21,6 +21,7 @@
 #include <linux/version.h>
 
 #include "index_journal.h"
+#include "index.h"
 #include "index_journal_fmt.h"
 #include "nexus.h"
 #include "nexus_vfs_compat.h"
@@ -82,7 +83,7 @@ static int jnl_open(const char *jnl_path, struct file **filep)
 	struct file *f;
 	int ret;
 
-	ret = kern_path(jnl_path, 0, &p);
+	ret = idx_store_path(jnl_path, 0, &p);
 	if (ret)
 		return ret;
 
@@ -113,7 +114,7 @@ static int jnl_ensure(const char *jnl_path)
 	memcpy(uuid_dir, jnl_path, (size_t)(slash - jnl_path));
 	uuid_dir[slash - jnl_path] = '\0';
 
-	ret = kern_path(jnl_path, 0, &parent_path);
+	ret = idx_store_path(jnl_path, 0, &parent_path);
 	if (ret == 0) {
 		path_put(&parent_path);
 		return 0;
@@ -121,7 +122,7 @@ static int jnl_ensure(const char *jnl_path)
 	if (ret != -ENOENT)
 		return ret;
 
-	ret = kern_path(uuid_dir, LOOKUP_DIRECTORY, &parent_path);
+	ret = idx_store_path(uuid_dir, LOOKUP_DIRECTORY, &parent_path);
 	if (ret)
 		return ret;
 
@@ -161,7 +162,7 @@ u64 idx_jnl_size(const char *data_path)
 	if (ret)
 		return 0;
 
-	ret = kern_path(jnl_path, 0, &p);
+	ret = idx_store_path(jnl_path, 0, &p);
 	if (ret)
 		return 0;
 
@@ -327,7 +328,7 @@ int idx_jnl_drain(const char *data_path)
 		return ret;
 
 	/* Make the base durable before dropping the log. */
-	if (kern_path(data_path, 0, &dp) == 0) {
+	if (idx_store_path(data_path, 0, &dp) == 0) {
 		df = dentry_open(&dp, O_RDWR | O_CLOEXEC, current_cred());
 		if (IS_ERR(df))
 			df = NULL;
@@ -544,7 +545,7 @@ int idx_jnl_unlink(const char *data_path)
 			return -ENAMETOOLONG;
 		memcpy(dir, jnl_path, dlen);
 		dir[dlen] = '\0';
-		ret = kern_path(dir, LOOKUP_DIRECTORY, &parent_path);
+		ret = idx_store_path(dir, LOOKUP_DIRECTORY, &parent_path);
 	}
 	if (ret)
 		return (ret == -ENOENT) ? 0 : ret;

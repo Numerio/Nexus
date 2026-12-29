@@ -20,6 +20,8 @@ long nexus_index_ioctl_dir_open(unsigned long arg);
 long nexus_index_ioctl_create(unsigned long arg);
 long nexus_index_ioctl_remove(unsigned long arg);
 long nexus_index_ioctl_stat(unsigned long arg);
+long nexus_index_ioctl_stat2(unsigned long arg);
+long nexus_index_ioctl_rebuild(unsigned long arg);
 
 /* Content storage: the write's type must match the marker's index_type
  * (missing = string), else -EINVAL. */
@@ -44,6 +46,9 @@ int nexus_index_enum(struct inode *volume_root, const char *index_name,
 /* Dirty bit for mutations the attribute ioctls do not see. Queries walk
  * while it is set, and setting it queues a background rebuild. */
 void nexus_index_mark_dirty(struct inode *inode);
+/* Every volume of the superblock; callable from atomic context. */
+void nexus_index_mark_dirty_all(struct inode *inode);
+int  nexus_index_vol_register(struct inode *volume_root);
 bool nexus_index_is_dirty(struct inode *inode);
 
 /* Queue a pending rebuild from a query's root path. */
@@ -57,7 +62,11 @@ enum {
 	NEXUS_IDX_EV_XATTR,	/* xattr_name written or removed */
 };
 bool nexus_index_dentry_in_store(struct dentry *d);
+
+/* Resolve an absolute store path (any context, kernel threads included). */
+int idx_store_path(const char *abs, unsigned int flags, struct path *out);
 void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
+		       struct inode *dir,
 		       const char *xattr_name);
 
 /* Non-journaled applies for the rebuild walk. */

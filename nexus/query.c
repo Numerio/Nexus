@@ -1004,9 +1004,14 @@ struct query_ctx {
 	/* Nested-subvolume pass: the walk lists directories only and
 	 * collects the roots of other subvolumes instead of descending. */
 	bool		walk_subvols;
+	bool		nested_collect;	/* collect only, no results */
 	struct dentry	**nested;
 	unsigned int	nested_n;
 	unsigned int	nested_cap;
+
+	/* Subvolume id of the query root, valid when subvol_ok. */
+	u64		subvol;
+	bool		subvol_ok;
 };
 
 #define Q_ATTR_FAST_LEN 128
@@ -1391,6 +1396,16 @@ static int q_walk_open_dir(struct query_ctx *ctx, struct dentry *dir,
 
 /* Process the top frame's batch until it is consumed or a subdirectory is
  * pushed; the batch resumes once that subtree is done. */
+static bool q_dir_chain_listable(struct query_ctx *ctx, struct dentry *dir);
+
+/* The item is in the query root's volume. */
+static bool q_same_vol(struct query_ctx *ctx, struct inode *inode)
+{
+	if (ctx->subvol_ok)
+		return nexus_inode_in_subvol(inode, ctx->subvol);
+	return nexus_same_volume(inode, d_inode(ctx->root_path.dentry));
+}
+
 static int q_nested_add(struct query_ctx *ctx, struct dentry *dir)
 {
 	if (ctx->nested_n == ctx->nested_cap) {
@@ -1456,11 +1471,10 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 			/* Every subvolume root is inode 256, so only those
 			 * need the subvolume lookup. */
 			nested = inode->i_ino == Q_BTRFS_ROOT_INO &&
-				 !nexus_same_volume(inode,
-					d_inode(ctx->root_path.dentry));
+				 !q_same_vol(ctx, inode);
 		}
 
-		if ((!ctx->walk_subvols || nested)
+		if ((!ctx->walk_subvols || nested) && !ctx->nested_collect
 		    && q_eval_node(ctx, ctx->parsed.root, child, NULL)) {
 			if (ctx->walk_hit)
 				ret = ctx->walk_hit(ctx, cur->dir, child);
@@ -1600,27 +1614,273 @@ static int q_walk_tree(struct query_ctx *ctx, struct dentry *start)
 }
 
 /* A btrfs query root can hold nested subvolumes that the root subvolume's
- * index does not cover. Find their roots from directories alone, then walk
- * each subtree. */
-static int q_walk_nested(struct query_ctx *ctx)
+ * index does not cover. Their roots are cached per (superblock, subvolume)
+ * as paths from the superblock root: no dentry is pinned across an unmount.
+ * A directory change that may move a root bumps q_nested_gen and the next
+ * query rebuilds the entry. */
+struct q_nested_cache {
+	struct list_head	list;
+	struct super_block	*sb;
+	u64			subvol;
+	unsigned int		gen;
+	unsigned int		n;
+	char			**paths;
+	refcount_t		ref;
+};
+
+static LIST_HEAD(q_nested_list);
+static DEFINE_SPINLOCK(q_nested_lock);
+static atomic_t q_nested_gen = ATOMIC_INIT(0);
+
+void nexus_query_nested_bump(void)
+{
+	atomic_inc(&q_nested_gen);
+}
+
+static void q_nested_put(struct q_nested_cache *c)
 {
 	unsigned int i;
+
+	if (!refcount_dec_and_test(&c->ref))
+		return;
+	for (i = 0; i < c->n; i++)
+		kfree(c->paths[i]);
+	kfree(c->paths);
+	kfree(c);
+}
+
+void nexus_query_nested_sb_gone(struct super_block *sb)
+{
+	struct q_nested_cache *c, *tmp;
+	LIST_HEAD(dead);
+
+	spin_lock(&q_nested_lock);
+	list_for_each_entry_safe(c, tmp, &q_nested_list, list)
+		if (c->sb == sb)
+			list_move(&c->list, &dead);
+	spin_unlock(&q_nested_lock);
+	list_for_each_entry_safe(c, tmp, &dead, list) {
+		list_del(&c->list);
+		q_nested_put(c);
+	}
+}
+
+static struct q_nested_cache *q_nested_find(struct super_block *sb, u64 subvol,
+					    unsigned int gen)
+{
+	struct q_nested_cache *c;
+
+	spin_lock(&q_nested_lock);
+	list_for_each_entry(c, &q_nested_list, list) {
+		if (c->sb == sb && c->subvol == subvol && c->gen == gen) {
+			refcount_inc(&c->ref);
+			spin_unlock(&q_nested_lock);
+			return c;
+		}
+	}
+	spin_unlock(&q_nested_lock);
+	return NULL;
+}
+
+/* Walks the whole subvolume with directory-search rights of its own: the
+ * cache serves every opener and each use checks the opener's rights. */
+static struct q_nested_cache *q_nested_build(struct query_ctx *ctx,
+					     unsigned int gen)
+{
+	struct q_nested_cache *c, *old, *tmp;
+	const struct cred *saved, *prev;
+	struct cred *priv;
+	struct dentry *start;
+	char *buf;
+	unsigned int i;
+	u64 subvol;
 	int ret;
 
-	if (!nexus_inode_is_btrfs(d_inode(ctx->root_path.dentry)))
-		return 0;
-
-	ctx->walk_subvols = true;
-	ret = q_walk_tree(ctx, ctx->root_path.dentry);
-	ctx->walk_subvols = false;
-	for (i = 0; i < ctx->nested_n; i++) {
-		if (!ret)
-			ret = q_walk_tree(ctx, ctx->nested[i]);
-		dput(ctx->nested[i]);
+	c = kzalloc(sizeof(*c), GFP_KERNEL);
+	buf = (char *)__get_free_page(GFP_KERNEL);
+	priv = prepare_creds();
+	start = nexus_volume_root_dentry(d_inode(ctx->root_path.dentry),
+					 &subvol);
+	if (!c || !buf || !priv || !start) {
+		ret = -ENOMEM;
+		goto fail;
 	}
+	cap_raise(priv->cap_effective, CAP_DAC_READ_SEARCH);
+	cap_raise(priv->cap_effective, CAP_DAC_OVERRIDE);
+
+	saved = ctx->cred;
+	ctx->cred = priv;
+	prev = override_creds(priv);
+	ctx->walk_subvols = true;
+	ctx->nested_collect = true;
+	ret = q_walk_tree(ctx, start);
+	ctx->nested_collect = false;
+	ctx->walk_subvols = false;
+	revert_creds(prev);
+	ctx->cred = saved;
+	if (ret)
+		goto fail;
+
+	if (ctx->nested_n) {
+		c->paths = kcalloc(ctx->nested_n, sizeof(*c->paths),
+				   GFP_KERNEL);
+		if (!c->paths) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+	}
+	for (i = 0; i < ctx->nested_n; i++) {
+		char *p = dentry_path_raw(ctx->nested[i], buf, PAGE_SIZE);
+
+		if (IS_ERR(p))
+			continue;
+		c->paths[c->n] = kstrdup(p, GFP_KERNEL);
+		if (!c->paths[c->n]) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		c->n++;
+	}
+
+	c->sb = ctx->root_path.dentry->d_sb;
+	c->subvol = subvol;
+	c->gen = gen;
+	refcount_set(&c->ref, 2);
+	spin_lock(&q_nested_lock);
+	list_for_each_entry_safe(old, tmp, &q_nested_list, list) {
+		if (old->sb == c->sb && old->subvol == subvol) {
+			list_del(&old->list);
+			q_nested_put(old);
+		}
+	}
+	list_add(&c->list, &q_nested_list);
+	spin_unlock(&q_nested_lock);
+	ret = 0;
+	goto out;
+fail:
+	if (c) {
+		for (i = 0; i < c->n; i++)
+			kfree(c->paths[i]);
+		kfree(c->paths);
+		kfree(c);
+	}
+	c = ERR_PTR(ret);
+out:
+	for (i = 0; i < ctx->nested_n; i++)
+		dput(ctx->nested[i]);
 	kfree(ctx->nested);
 	ctx->nested = NULL;
 	ctx->nested_n = ctx->nested_cap = 0;
+	if (start)
+		dput(start);
+	if (priv)
+		put_cred(priv);
+	if (buf)
+		free_page((unsigned long)buf);
+	return c;
+}
+
+/* Resolves a cached path from the superblock root as the current task. */
+static struct dentry *q_nested_resolve(struct super_block *sb, char *path)
+{
+	struct dentry *d = dget(sb->s_root);
+	char *comp = path;
+
+	while (*comp) {
+		struct dentry *next;
+		char *end;
+
+		while (*comp == '/')
+			comp++;
+		if (!*comp)
+			break;
+		end = strchr(comp, '/');
+		if (end)
+			*end = '\0';
+		next = nexus_lookup_one_unlocked(comp, d);
+		if (end)
+			*end = '/';
+		dput(d);
+		if (IS_ERR(next))
+			return NULL;
+		d = next;
+		if (!d_inode(d)) {
+			dput(d);
+			return NULL;
+		}
+		if (!end)
+			break;
+		comp = end;
+	}
+	return d;
+}
+
+static int q_walk_nested(struct query_ctx *ctx)
+{
+	struct dentry *root = ctx->root_path.dentry;
+	struct q_nested_cache *c;
+	unsigned int i, gen;
+	int ret = 0;
+
+	if (!nexus_inode_is_btrfs(d_inode(root)))
+		return 0;
+	if (!ctx->subvol_ok)
+		return 0;
+
+	gen = atomic_read(&q_nested_gen);
+	c = q_nested_find(root->d_sb, ctx->subvol, gen);
+	if (!c) {
+		c = q_nested_build(ctx, gen);
+		if (IS_ERR(c))
+			return PTR_ERR(c);
+	}
+
+	for (i = 0; i < c->n && !ret; i++) {
+		struct dentry *child, *parent;
+		struct inode *inode;
+		char *path = kstrdup(c->paths[i], GFP_KERNEL);
+
+		if (!path) {
+			ret = -ENOMEM;
+			break;
+		}
+		if (fatal_signal_pending(current)) {
+			kfree(path);
+			ret = -EINTR;
+			break;
+		}
+		child = q_nested_resolve(root->d_sb, path);
+		kfree(path);
+		if (!child)
+			continue;
+		inode = d_inode(child);
+		if (child == root || !is_subdir(child, root)) {
+			dput(child);
+			continue;
+		}
+		parent = dget_parent(child);
+		if (!q_dir_chain_listable(ctx, parent)) {
+			dput(parent);
+			dput(child);
+			continue;
+		}
+		if (ctx->walk_hit && ctx->walk_budget-- <= 0)
+			ret = -E2BIG;
+		else if (q_eval_node(ctx, ctx->parsed.root, child, NULL)) {
+			if (ctx->walk_hit)
+				ret = ctx->walk_hit(ctx, parent, child);
+			else
+				ret = q_add_result(ctx, parent, child,
+					inode->i_ino,
+					q_dtype_from_mode(inode->i_mode),
+					child->d_name.name, child->d_name.len);
+		}
+		if (!ret)
+			ret = q_walk_tree(ctx, child);
+		dput(parent);
+		dput(child);
+	}
+	q_nested_put(c);
 	return ret;
 }
 
@@ -2414,7 +2674,7 @@ static int q_index_emit_one(u64 parent_ino, u64 node_ino, void *ctx)
 		return 1;
 	/* ilookup() matches by number alone: another subvolume's directory
 	 * proves nothing here. */
-	if (!nexus_same_volume(pinode, d_inode(qctx->root_path.dentry))) {
+	if (!q_same_vol(qctx, pinode)) {
 		iput(pinode);
 		return 1;
 	}
@@ -2467,8 +2727,7 @@ static int q_index_emit_one(u64 parent_ino, u64 node_ino, void *ctx)
 	}
 
 	/* A nested subvolume root lists under a plain inode number. */
-	if (d_inode(child) && !nexus_same_volume(d_inode(child),
-			d_inode(qctx->root_path.dentry))) {
+	if (d_inode(child) && !q_same_vol(qctx, d_inode(child))) {
 		dput(child);
 		dput(pdent);
 		return 0;
@@ -2498,6 +2757,12 @@ static int q_index_enumerate_body(struct query_ctx *ctx,
 
 	if (!root_inode)
 		return 0;
+
+	if (nexus_volume_policy(root_inode) & NEXUS_VOLUME_POLICY_INDEX_OFF)
+		return 0;
+
+	/* Attaches the superblock watch so later changes are queued. */
+	nexus_index_vol_register(root_inode);
 
 	/* A foreign mutation may have gone unnoticed: walk until a rebuild. */
 	if (nexus_index_is_dirty(root_inode)) {
@@ -2668,6 +2933,12 @@ long nexus_query_ioctl_open(unsigned long arg)
 		ctx->root_ino = root.dentry->d_inode
 			? root.dentry->d_inode->i_ino : 0;
 		ctx->idmap = mnt_idmap(root.mnt);
+		if (root.dentry->d_inode) {
+			ctx->subvol_ok =
+				!nexus_inode_is_btrfs(root.dentry->d_inode) ||
+				!nexus_inode_subvol(root.dentry->d_inode,
+						    &ctx->subvol);
+		}
 	}
 
 	/* Register before enumerating so no event is missed. */

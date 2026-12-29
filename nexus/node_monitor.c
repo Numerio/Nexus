@@ -345,6 +345,9 @@ struct nm_child_dir {
 	struct hlist_node hash;
 	dev_t            device;
 	ino_t            ino;
+	/* Identity only, never dereferenced: subvolume roots share (dev, ino).
+	 * The mark's connector pins the inode while nmarks > 0. */
+	const struct inode *iptr;
 	unsigned int     nmarks;	/* marks joined to this directory */
 	struct list_head entries;
 };
@@ -372,12 +375,13 @@ static u32 nm_child_key(const void *dir, const char *name)
 }
 
 /* Caller holds nm_child_names_lock. */
-static struct nm_child_dir *nm_cdir_find(dev_t device, ino_t ino)
+static struct nm_child_dir *nm_cdir_find(dev_t device, ino_t ino,
+	const struct inode *iptr)
 {
 	struct nm_child_dir *d;
 
 	hash_for_each_possible(nm_child_dirs, d, hash, (u32)(ino ^ device)) {
-		if (d->device == device && d->ino == ino)
+		if (d->device == device && d->ino == ino && d->iptr == iptr)
 			return d;
 	}
 	return NULL;
@@ -411,6 +415,9 @@ struct nexus_mark {
 	struct fsnotify_mark fs_mark;
 	dev_t device;
 	ino_t inode;
+	/* Identity only, never dereferenced; the fsnotify connector pins the
+	 * inode. (device, inode) alone repeats across btrfs subvolumes. */
+	const struct inode *iptr;
 	bool is_dir;
 
 	struct list_head listeners;     // protected by lock
@@ -565,6 +572,7 @@ struct nm_shard {
 	spinlock_t			lock;
 	DECLARE_HASHTABLE(receivers, 6);
 	struct work_struct	work;
+	atomic_t			held;
 };
 static struct nm_shard nm_shards[NM_SHARDS];
 
@@ -847,10 +855,10 @@ struct nm_receiver {
 	unsigned int			lost_capacity;
 };
 
-/* Past this many held for all ports, the largest holder in the current
- * shard is overflowed. */
+/* Past this many held in a shard (NM_HELD_MAX shared out evenly), the
+ * largest holder in that shard is overflowed. */
 #define NM_HELD_MAX		16384
-static atomic_t nm_held = ATOMIC_INIT(0);
+#define NM_SHARD_HELD_MAX	(NM_HELD_MAX / NM_SHARDS)
 
 /* Drops the vref refs the message holds, returns its budget and frees it. */
 static void nm_notif_done(struct deferred_notification *notif)
@@ -906,7 +914,7 @@ static void nm_receiver_drop_waiting(struct nm_receiver *r)
 		list_del(&notif->list);
 		nm_notif_done(notif);
 	}
-	atomic_sub(r->count, &nm_held);
+	atomic_sub(r->count, &nm_shard_of(r->port)->held);
 	r->count = 0;
 }
 
@@ -971,7 +979,8 @@ static void nm_receiver_hold(struct nm_receiver *r,
 	list_add_tail(&notif->list, &r->waiting);
 	r->count++;
 
-	if (atomic_inc_return(&nm_held) > NM_HELD_MAX) {
+	if (atomic_inc_return(&nm_shard_of(r->port)->held)
+			> NM_SHARD_HELD_MAX) {
 		struct nm_receiver *largest = r, *other;
 		int bucket;
 
@@ -1013,7 +1022,7 @@ static void nm_receiver_drain(struct nm_receiver *r)
 			goto gone;
 		list_del(&notif->list);
 		r->count--;
-		atomic_dec(&nm_held);
+		atomic_dec(&nm_shard_of(r->port)->held);
 		if (status != B_OK)
 			nm_receiver_lose(r, notif->token);
 		nm_notif_done(notif);
@@ -1397,7 +1406,7 @@ static struct nm_child_dir *nm_cdir_join(struct nexus_mark *mark,
 
 	if (dir || mark->cdir_dead)
 		return dir;
-	dir = nm_cdir_find(mark->device, mark->inode);
+	dir = nm_cdir_find(mark->device, mark->inode, mark->iptr);
 	if (!dir) {
 		if (!newdir || !*newdir)
 			return NULL;
@@ -1405,6 +1414,7 @@ static struct nm_child_dir *nm_cdir_join(struct nexus_mark *mark,
 		*newdir = NULL;
 		dir->device = mark->device;
 		dir->ino = mark->inode;
+		dir->iptr = mark->iptr;
 		INIT_LIST_HEAD(&dir->entries);
 		hash_add(nm_child_dirs, &dir->hash,
 			(u32)(dir->ino ^ dir->device));
@@ -2240,25 +2250,36 @@ static int nm_sb_handle_event(struct fsnotify_group *group, u32 mask,
 	if (file_name)
 		name = file_name->name;
 
+	if (xattr_name && (mask & FS_ATTRIB))
+		nexus_volume_policy_xattr_event(inode->i_sb, xattr_name);
+	/* Nested-subvolume roots are cached; any change of the directory
+	 * tree on btrfs may move one. */
+	if ((mask & (FS_CREATE | FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO)) &&
+	    S_ISDIR(inode->i_mode) && nexus_inode_is_btrfs(inode) &&
+	    (inode->i_ino == 256 || (mask & (FS_MOVED_FROM | FS_MOVED_TO))))
+		nexus_query_nested_bump();
+
 	/* The store's own churn is not a foreign change. */
 	if (mask & (FS_DELETE | FS_MOVED_TO)) {
 		if (!nexus_index_dentry_in_store(ev_dentry)) {
 			if (mask & FS_MOVED_TO)
 				nexus_index_event(inode, NEXUS_IDX_EV_MOVE,
-						  dir ? dir->i_ino : 0, NULL);
+						  dir ? dir->i_ino : 0,
+						  NULL, NULL);
 			else if (!inode->i_nlink)
 				nexus_index_event(inode,
-						  NEXUS_IDX_EV_DELETE, 0, NULL);
+						  NEXUS_IDX_EV_DELETE, 0,
+						  dir, NULL);
 		}
 	} else if (mask & FS_MOVED_FROM) {
 		/* The matching MOVED_TO carries the new parent. */
 	} else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]) {
 		if (!*this_cpu_ptr(&nexus_nm_ioctl_notify_depth))
 			nexus_index_event(inode, NEXUS_IDX_EV_XATTR, 0,
-					  xattr_name);
+					  NULL, xattr_name);
 	} else if ((mask & FS_ATTRIB) && !inode->i_nlink) {
 		/* The target of a rename over it. */
-		nexus_index_event(inode, NEXUS_IDX_EV_DELETE, 0, NULL);
+		nexus_index_event(inode, NEXUS_IDX_EV_DELETE, 0, NULL, NULL);
 	}
 
 	if (!nexus_query_have_live())
@@ -2561,14 +2582,6 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	if (!mask)
 		return 0;
 
-	/* Foreign deletes, moves and xattr writes bypass the index update
-	 * path: flag the indexes stale. */
-	if (mask & (FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO))
-		nexus_index_mark_dirty(inode);
-	else if ((mask & FS_ATTRIB) && xattr_name && xattr_name[0]
-		 && !*this_cpu_ptr(&nexus_nm_ioctl_notify_depth))
-		nexus_index_mark_dirty(inode);
-
 	/* Live queries run on the dispatch worker, this callback is atomic. */
 	if (!nm_sb_watched(inode->i_sb)) {
 		u32 qop = nm_query_opcode(mask, xattr_name);
@@ -2633,7 +2646,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 		fs_mark = iter_info->marks[type];
 		if (fs_mark && fs_mark->group == group) {
 			mark = get_nexus_mark(fs_mark);
-			if (mark->inode == ino && mark->device == device)
+			if (mark->iptr == inode)
 				own_mark = mark;
 		}
 	}
@@ -2662,12 +2675,11 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 		mark = get_nexus_mark(fs_mark);
 		node_vref_id = mark->vref_id;
 
-		bool mark_is_dir = dir && mark->inode == dir->i_ino &&
-			mark->device == device;
+		bool mark_is_dir = dir && mark->iptr == dir;
 
 		/* Stat-class event on a child, seen through its directory. */
 		bool child_ev = mark_is_dir && name[0]
-			&& !(mark->inode == ino && mark->device == device)
+			&& mark->iptr != inode
 			&& (mask & (FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE));
 		int32_t child_vref = -1;
 		bool child_vref_tried = false;
@@ -2730,8 +2742,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 		bool stat_send = inode->i_nlink != 0;
 		uint32_t stat_fields = B_STAT_MODE | B_STAT_UID | B_STAT_GID |
 			B_STAT_CHANGE_TIME;
-		if ((mask & FS_ATTRIB) && mark->inode == ino &&
-		    mark->device == device) {
+		if ((mask & FS_ATTRIB) && mark->iptr == inode) {
 			struct nm_stat_snap cur;
 			bool have = false, unlock = false;
 
@@ -3652,8 +3663,7 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 
 	spin_lock_irqsave(&marks_hash_lock, hflags);
 	hlist_for_each_entry(existing, &marks_hash[h], hash_node) {
-		if (existing->device == inode->i_sb->s_dev &&
-		    existing->inode == inode->i_ino) {
+		if (existing->iptr == inode) {
 			/* nexus_mark_free calls hlist_del_init late, so a mark
 			 * can be in the hash with refcnt == 0. Skip corpses. */
 			if (!refcount_inc_not_zero(&existing->fs_mark.refcnt))
@@ -3684,6 +3694,7 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 
 	mark->device = inode->i_sb->s_dev;
 	mark->inode = inode->i_ino;
+	mark->iptr = inode;
 	mark->is_dir = S_ISDIR(inode->i_mode);
 	mark->vref_id = -1;
 	mark->node_path = NULL;
@@ -3717,8 +3728,7 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 		struct nexus_mark *winner;
 		spin_lock_irqsave(&marks_hash_lock, hflags);
 		hlist_for_each_entry(winner, &marks_hash[h], hash_node) {
-			if (winner->device == inode->i_sb->s_dev &&
-			    winner->inode == inode->i_ino) {
+			if (winner->iptr == inode) {
 				if (!refcount_inc_not_zero(&winner->fs_mark.refcnt))
 					continue;
 				spin_unlock_irqrestore(&marks_hash_lock, hflags);
@@ -4469,6 +4479,10 @@ static long nexus_nm_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	}
 	case NEXUS_QUERY_VOLUME_FLAGS:
 		return nexus_volume_ioctl_query_flags(arg);
+	case NEXUS_VOLUME_SET_POLICY:
+		return nexus_volume_ioctl_set_policy(arg);
+	case NEXUS_VOLUME_GET_POLICY:
+		return nexus_volume_ioctl_get_policy(arg);
 	case NEXUS_ATTR_DIR_OPEN:
 		return nexus_attr_ioctl_dir_open(arg);
 	case NEXUS_ATTR_READ:
@@ -4489,6 +4503,10 @@ static long nexus_nm_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		return nexus_index_ioctl_remove(arg);
 	case NEXUS_INDEX_STAT:
 		return nexus_index_ioctl_stat(arg);
+	case NEXUS_INDEX_STAT2:
+		return nexus_index_ioctl_stat2(arg);
+	case NEXUS_INDEX_REBUILD:
+		return nexus_index_ioctl_rebuild(arg);
 	case NEXUS_QUERY_OPEN:
 		return nexus_query_ioctl_open(arg);
 	default:

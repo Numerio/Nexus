@@ -581,6 +581,25 @@ struct nexus_query_open {
 #define NEXUS_INDEX_CREATE    _IOW ('F', 21, struct nexus_index_create)
 #define NEXUS_INDEX_REMOVE    _IOW ('F', 22, struct nexus_index_remove)
 #define NEXUS_INDEX_STAT      _IOWR('F', 23, struct nexus_index_stat)
+#define NEXUS_INDEX_REBUILD   _IOW ('F', 24, struct nexus_index_rebuild)
+#define NEXUS_INDEX_STAT2     _IOWR('F', 25, struct nexus_index_stat2)
+
+/* Per-volume policy: flags can only disable what the filesystem offers. */
+#define NEXUS_VOLUME_POLICY_QUERY_OFF	0x1
+#define NEXUS_VOLUME_POLICY_INDEX_OFF	0x2
+
+struct nexus_volume_policy {
+	int32_t  target_fd;
+	uint32_t flags;
+};
+
+#define NEXUS_VOLUME_SET_POLICY _IOW ('F', 26, struct nexus_volume_policy)
+#define NEXUS_VOLUME_GET_POLICY _IOWR('F', 27, struct nexus_volume_policy)
+
+/* nexus_index_stat2.state */
+#define NEXUS_INDEX_UPTODATE	0
+#define NEXUS_INDEX_DIRTY	1
+#define NEXUS_INDEX_REBUILDING	2
 
 struct nexus_index_dir_open {
 	int32_t target_fd;
@@ -608,6 +627,22 @@ struct nexus_index_stat {
 	int64_t  creation_time;
 	uint32_t uid;
 	uint32_t gid;
+};
+
+/* An empty name rebuilds every index of the volume. */
+struct nexus_index_rebuild {
+	int32_t target_fd;
+	char  name[256];
+};
+
+/* NEXUS_INDEX_STAT with the store figures. The ioctl number encodes the
+ * size, so the original struct and its number stay as they were. */
+struct nexus_index_stat2 {
+	struct nexus_index_stat	base;
+	uint64_t entries;	/* distinct keys in the folded store */
+	uint64_t store_bytes;	/* .data plus .jnl */
+	uint32_t state;		/* NEXUS_INDEX_UPTODATE, _DIRTY, _REBUILDING */
+	uint32_t reserved;
 };
 
 

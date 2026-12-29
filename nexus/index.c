@@ -41,6 +41,7 @@
 #include "index_store.h"
 #include "nexus.h"
 #include "volume.h"
+#include "query.h"
 #include "node_monitor.h"
 
 
@@ -73,14 +74,19 @@ static bool idx_store_ctx_ok(void);
 static int idx_vol_check(struct inode *inode);
 static void idx_vol_path_hint(struct file *f);
 
-/* The root of f's mount as a path, only when the mount shows the whole
- * superblock (a bind mount of a subdirectory does not). No reference is
- * taken. NULL otherwise. */
+/* The root of f's mount as a path, only when the mount shows f's whole
+ * volume: the superblock, or on btrfs a subvolume root holding f (a bind
+ * mount of a subdirectory does not). No reference is taken. NULL
+ * otherwise. */
 static const struct path *idx_full_vol_path(struct file *f, struct path *out)
 {
 	struct vfsmount *mnt = f->f_path.mnt;
+	struct inode *ri = d_inode(mnt->mnt_root);
 
-	if (mnt->mnt_root != mnt->mnt_sb->s_root)
+	if (mnt->mnt_root != mnt->mnt_sb->s_root &&
+	    !(nexus_inode_is_btrfs(ri) && ri->i_ino == 256))
+		return NULL;
+	if (!nexus_same_volume(file_inode(f), ri))
 		return NULL;
 	out->mnt = mnt;
 	out->dentry = mnt->mnt_root;
@@ -220,6 +226,40 @@ static int build_marker_path(const char *dir, const char *name,
 	return 0;
 }
 
+/* Resolve an absolute store path as init sees it. Kernel threads run on
+ * init_fs, whose root is the pre-switch_root rootfs, so they look up from
+ * pid 1's root instead. */
+int idx_store_path(const char *abs, unsigned int flags, struct path *out)
+{
+	struct path root = { };
+	struct task_struct *init;
+	struct pid *pid;
+	int ret;
+
+	if (!(current->flags & PF_KTHREAD))
+		return kern_path(abs, flags, out);
+
+	rcu_read_lock();
+	pid = get_pid(find_pid_ns(1, &init_pid_ns));
+	rcu_read_unlock();
+	init = get_pid_task(pid, PIDTYPE_PID);
+	put_pid(pid);
+	if (!init)
+		return -ENOENT;
+
+	task_lock(init);
+	if (init->fs)
+		get_fs_root(init->fs, &root);
+	task_unlock(init);
+	put_task_struct(init);
+	if (!root.dentry)
+		return -ENOENT;
+
+	ret = vfs_path_lookup(root.dentry, root.mnt, abs, flags, out);
+	path_put(&root);
+	return ret;
+}
+
 /* Store paths are absolute: resolve them only where they mean what init
  * sees, never in a private mount namespace or under a chroot. */
 static bool idx_store_ctx_ok(void)
@@ -319,7 +359,7 @@ static int ensure_dir(const char *path, umode_t mode)
 	memcpy(parent_buf, path, parent_len);
 	parent_buf[parent_len] = '\0';
 
-	ret = kern_path(parent_buf, LOOKUP_DIRECTORY, &parent_path);
+	ret = idx_store_path(parent_buf, LOOKUP_DIRECTORY, &parent_path);
 	if (ret)
 		return ret;
 
@@ -391,7 +431,7 @@ static int idx_scan_dir(const char *dir, struct idx_ent *ents, int max,
 	struct file *f;
 	int ret;
 
-	ret = kern_path(dir, LOOKUP_DIRECTORY, &p);
+	ret = idx_store_path(dir, LOOKUP_DIRECTORY, &p);
 	if (ret)
 		return ret;
 	f = dentry_open(&p, O_RDONLY | O_DIRECTORY, current_cred());
@@ -415,7 +455,7 @@ static int idx_make_marker(const char *dir, const char *name, __u32 type,
 	__u32 le_val;
 	int ret;
 
-	ret = kern_path(dir, LOOKUP_DIRECTORY, &parent_path);
+	ret = idx_store_path(dir, LOOKUP_DIRECTORY, &parent_path);
 	if (ret)
 		return ret;
 
@@ -460,7 +500,7 @@ static int idx_unlink_marker(const char *dir, const char *name)
 	struct dentry *marker;
 	int ret;
 
-	ret = kern_path(dir, LOOKUP_DIRECTORY, &parent_path);
+	ret = idx_store_path(dir, LOOKUP_DIRECTORY, &parent_path);
 	if (ret)
 		return ret;
 
@@ -511,14 +551,14 @@ static int idx_migrate_volume(const char *uuid)
 	if (ret)
 		return ret;
 
-	ret = kern_path(users_dir, LOOKUP_DIRECTORY, &p);
+	ret = idx_store_path(users_dir, LOOKUP_DIRECTORY, &p);
 	if (!ret) {
 		path_put(&p);
 		return 0;
 	}
 	if (ret != -ENOENT)
 		return ret;
-	ret = kern_path(uuid_dir, LOOKUP_DIRECTORY, &p);
+	ret = idx_store_path(uuid_dir, LOOKUP_DIRECTORY, &p);
 	if (ret)
 		return ret == -ENOENT ? 0 : ret;
 	path_put(&p);
@@ -533,7 +573,7 @@ static int idx_migrate_volume(const char *uuid)
 	}
 
 	mutex_lock(&idx_migrate_lock);
-	ret = kern_path(users_dir, LOOKUP_DIRECTORY, &p);
+	ret = idx_store_path(users_dir, LOOKUP_DIRECTORY, &p);
 	if (!ret) {
 		path_put(&p);
 		goto out;
@@ -557,7 +597,7 @@ static int idx_migrate_volume(const char *uuid)
 						sizeof(path));
 			if (ret)
 				goto out;
-			ret = kern_path(path, 0, &p);
+			ret = idx_store_path(path, 0, &p);
 			if (ret)
 				goto out;
 			x = vfs_getxattr(&nop_mnt_idmap, p.dentry,
@@ -644,7 +684,7 @@ static int idx_find_marker(const char *uuid, const char *name,
 		ret = build_marker_path(dir, name, path, sizeof(path));
 		if (ret)
 			return ret;
-		ret = kern_path(path, 0, out);
+		ret = idx_store_path(path, 0, out);
 		if (ret != -ENOENT && ret != -ENOTDIR)
 			return ret;
 	}
@@ -655,7 +695,7 @@ static int idx_find_marker(const char *uuid, const char *name,
 	ret = build_marker_path(dir, name, path, sizeof(path));
 	if (ret)
 		return ret;
-	return kern_path(path, 0, out);
+	return idx_store_path(path, 0, out);
 }
 
 
@@ -708,7 +748,7 @@ static int idx_read_entry_type(const char *entry_path, u32 *type_out)
 	ssize_t xret;
 	int ret;
 
-	ret = kern_path(entry_path, 0, &mp);
+	ret = idx_store_path(entry_path, 0, &mp);
 	if (ret)
 		return ret;
 	xret = vfs_getxattr(&nop_mnt_idmap, mp.dentry, IDX_XATTR_TYPE,
@@ -746,7 +786,7 @@ static int __idx_data_attach(struct inode *inode, const struct path *root,
 	if (ret)
 		return ret;
 
-	ret = kern_path(entry, 0, &p);
+	ret = idx_store_path(entry, 0, &p);
 	if (ret == 0) {
 		path_put(&p);
 		ret = idx_read_entry_type(entry, &have);
@@ -826,7 +866,7 @@ static bool idx_has_holder(const char *uuid, const char *name)
 
 	if (!build_system_dir_path(uuid, dir, sizeof(dir)) &&
 	    !build_marker_path(dir, name, path, sizeof(path)) &&
-	    kern_path(path, 0, &p) == 0) {
+	    idx_store_path(path, 0, &p) == 0) {
 		path_put(&p);
 		return true;
 	}
@@ -844,7 +884,7 @@ static bool idx_has_holder(const char *uuid, const char *name)
 						sizeof(udir)) ||
 			    build_marker_path(udir, name, path, sizeof(path)))
 				continue;
-			if (kern_path(path, 0, &p) == 0) {
+			if (idx_store_path(path, 0, &p) == 0) {
 				path_put(&p);
 				found = true;
 			}
@@ -977,7 +1017,7 @@ static struct file *idx_open_dir(const char *dir)
 	if (!c)
 		return ERR_PTR(-ENOMEM);
 
-	ret = kern_path(dir, LOOKUP_DIRECTORY, &p);
+	ret = idx_store_path(dir, LOOKUP_DIRECTORY, &p);
 	if (ret) {
 		idx_store_creds_put(c, old);
 		return ret == -ENOENT ? NULL : ERR_PTR(ret);
@@ -1193,90 +1233,16 @@ out_fput:
 }
 
 
+static long idx_stat_common(unsigned long arg, bool v2);
+
 long nexus_index_ioctl_stat(unsigned long arg)
 {
-	struct nexus_index_stat req;
-	struct file *target_file;
-	struct inode *inode;
-	char uuid[UUID_STR_LEN];
-	struct path mpath;
-	struct kstat kst;
-	__u32 le_val;
-	ssize_t xret;
-	struct cred *c;
-	const struct cred *old;
-	int ret;
+	return idx_stat_common(arg, false);
+}
 
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-
-	req.name[sizeof(req.name) - 1] = '\0';
-
-	ret = validate_index_name(req.name);
-	if (ret < 0)
-		return ret;
-
-	ret = resolve_target(req.target_fd, &target_file, &inode, uuid);
-	if (ret)
-		return ret;
-
-	ret = check_index_caps(inode, false);
-	if (ret)
-		goto out_fput;
-
-	c = idx_store_creds(&old);
-	if (!c) {
-		ret = -ENOMEM;
-		goto out_fput;
-	}
-	ret = idx_migrate_volume(uuid);
-	if (ret)
-		goto out_creds;
-
-	ret = idx_find_marker(uuid, req.name, &mpath);
-	if (ret)
-		goto out_creds;
-
-	xret = vfs_getxattr(&nop_mnt_idmap, mpath.dentry, IDX_XATTR_TYPE,
-			    &le_val, sizeof(le_val));
-	if (xret < 0) {
-		ret = (int)xret;
-		goto out_path;
-	}
-	req.type = le32_to_cpu(le_val);
-
-	xret = vfs_getxattr(&nop_mnt_idmap, mpath.dentry, IDX_XATTR_FLAGS,
-			    &le_val, sizeof(le_val));
-	if (xret < 0)
-		req.flags = 0;
-	else
-		req.flags = le32_to_cpu(le_val);
-
-	ret = vfs_getattr(&mpath, &kst, STATX_MTIME | STATX_CTIME,
-			  AT_STATX_SYNC_AS_STAT);
-	if (ret)
-		goto out_path;
-
-	/* The store is shared across users: its size is not theirs to see. */
-	req.size = 0;
-	req.modification_time = (__s64)kst.mtime.tv_sec;
-	req.creation_time     = (__s64)kst.ctime.tv_sec;
-	req.uid               = 0;
-	req.gid               = 0;
-
-	if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
-		ret = -EFAULT;
-		goto out_path;
-	}
-	ret = 0;
-
-out_path:
-	path_put(&mpath);
-out_creds:
-	idx_store_creds_put(c, old);
-out_fput:
-	fput(target_file);
-	return ret;
+long nexus_index_ioctl_stat2(unsigned long arg)
+{
+	return idx_stat_common(arg, true);
 }
 
 
@@ -1458,7 +1424,7 @@ static int idx_tree_open(const char *data_path, bool migrate,
 	struct file *f;
 	int ret;
 
-	ret = kern_path(data_path, 0, &p);
+	ret = idx_store_path(data_path, 0, &p);
 	if (ret)
 		return ret;
 	f = dentry_open(&p, O_RDWR | O_CLOEXEC, current_cred());
@@ -1645,7 +1611,7 @@ static int idx_ensure_data_path_locked(const char *data_path)
 	if (ret < 0 || (size_t)ret >= sizeof(dname))
 		return -ENAMETOOLONG;
 
-	ret = kern_path(uuid_dir, LOOKUP_DIRECTORY, &parent_path);
+	ret = idx_store_path(uuid_dir, LOOKUP_DIRECTORY, &parent_path);
 	if (ret)
 		return ret;
 
@@ -1941,6 +1907,8 @@ static int idx_vol_check(struct inode *inode)
 
 	if (!inode || !inode->i_sb)
 		return 0;
+	if (nexus_volume_policy(inode) & NEXUS_VOLUME_POLICY_INDEX_OFF)
+		return -EOPNOTSUPP;
 	spin_lock(&idx_vols_lock);
 	v = idx_vol_lookup(inode->i_sb);
 	if (v && v->conflict)
@@ -2032,9 +2000,12 @@ static void idx_vol_state_drop(struct super_block *sb);
 /* Queue the rebuild a volume is waiting for, from the volume's own path. */
 static void idx_vol_path_take(struct super_block *sb, const struct path *vp)
 {
+	struct inode *vol = d_inode(vp->dentry);
 	struct idx_vol *v;
 	bool take = false;
 
+	if (!vol)
+		return;
 	spin_lock(&idx_vols_lock);
 	v = idx_vol_lookup(sb);
 	if (v && v->pending && !v->conflict) {
@@ -2042,8 +2013,13 @@ static void idx_vol_path_take(struct super_block *sb, const struct path *vp)
 		take = true;
 	}
 	spin_unlock(&idx_vols_lock);
-	if (take && sb->s_root->d_inode)
-		idx_rebuild_volume(sb->s_root->d_inode, vp);
+	if (take && !nexus_index_is_dirty(vol)) {
+		/* Another subvolume is the dirty one: keep waiting. */
+		idx_vol_set_pending(sb);
+		take = false;
+	}
+	if (take)
+		idx_rebuild_volume(vol, vp);
 }
 
 static void idx_vol_path_hint(struct file *f)
@@ -2055,12 +2031,17 @@ static void idx_vol_path_hint(struct file *f)
 }
 
 /* A query found the volume dirty: when its root shows the whole
- * superblock, the pending rebuild can be queued from it. */
+ * volume (the superblock, or a btrfs subvolume), the pending rebuild can
+ * be queued from it. */
 void nexus_index_query_hint(const struct path *root)
 {
 	struct super_block *sb = root->mnt->mnt_sb;
+	struct inode *ri = d_inode(root->dentry);
 
-	if (root->mnt->mnt_root != sb->s_root || root->dentry != sb->s_root)
+	if (root->mnt->mnt_root != root->dentry || !ri)
+		return;
+	if (root->dentry != sb->s_root &&
+	    !(nexus_inode_is_btrfs(ri) && ri->i_ino == 256))
 		return;
 	if (!idx_store_ctx_ok() || !sb->s_root->d_inode)
 		return;
@@ -2070,12 +2051,22 @@ void nexus_index_query_hint(const struct path *root)
 }
 
 /* The superblock is going away and its watch with it (mark teardown). */
+static void idx_kicks_purge(struct super_block *sb);
+
+int nexus_index_vol_register(struct inode *volume_root)
+{
+	return idx_vol_register(volume_root);
+}
+
 void nexus_index_sb_gone(struct super_block *sb)
 {
 	struct idx_vol *v;
 
+	nexus_volume_policy_sb_gone(sb);
+	nexus_query_nested_sb_gone(sb);
 	idx_vol_state_drop(sb);
 	idx_vq_remove(sb);
+	idx_kicks_purge(sb);
 	spin_lock(&idx_vols_lock);
 	v = idx_vol_lookup(sb);
 	if (v)
@@ -2164,10 +2155,14 @@ static void idx_vq_add(struct super_block *sb)
 static void idx_vq_remove(struct super_block *sb)
 {
 	struct idx_vq *q;
+	struct idx_qitem *it, *tmp;
 	LIST_HEAD(drop);
 	unsigned long flags;
 
 	spin_lock_irqsave(&idx_vq_lock, flags);
+	list_for_each_entry_safe(it, tmp, &idx_q_trash, list)
+		if (it->inode && it->inode->i_sb == sb)
+			list_move(&it->list, &drop);
 	q = idx_vq_find(sb);
 	if (q) {
 		q->dying = true;
@@ -2175,9 +2170,9 @@ static void idx_vq_remove(struct super_block *sb)
 		q->n = 0;
 	}
 	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	idx_q_free_items(&drop);
 	if (!q)
 		return;
-	idx_q_free_items(&drop);
 	wait_event(q->wq, !READ_ONCE(q->draining));
 	spin_lock_irqsave(&idx_vq_lock, flags);
 	list_del(&q->list);
@@ -2195,7 +2190,7 @@ static void idx_store_root_resolve(void)
 
 	if (READ_ONCE(idx_store_root))
 		return;
-	if (kern_path(INDEXES_ROOT, LOOKUP_DIRECTORY, &p))
+	if (idx_store_path(INDEXES_ROOT, LOOKUP_DIRECTORY, &p))
 		return;
 	if (cmpxchg(&idx_store_root, NULL, p.dentry))
 		dput(p.dentry);
@@ -2212,7 +2207,7 @@ bool nexus_index_dentry_in_store(struct dentry *d)
 
 /* Atomic context. */
 void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
-		       const char *xattr_name)
+		       struct inode *dir, const char *xattr_name)
 {
 	struct idx_qitem *it, *last;
 	struct idx_vq *q;
@@ -2262,6 +2257,9 @@ void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
 			kfree(it);
 			return;
 		}
+	} else if (dir && nexus_inode_is_btrfs(inode)) {
+		/* The parent names the subvolume the gone entry lived in. */
+		it->inode = igrab(dir);
 	}
 
 	spin_lock_irqsave(&idx_vq_lock, flags);
@@ -2297,7 +2295,7 @@ drop_all:
 	spin_unlock_irqrestore(&idx_vq_lock, flags);
 	queue_work(nexus_wq, &idx_q_work);
 dirty:
-	nexus_index_mark_dirty(inode);
+	nexus_index_mark_dirty_all(inode);
 }
 
 struct idx_nm {
@@ -2436,8 +2434,7 @@ static int idx_q_apply(struct inode *root, struct idx_qitem *it,
 	u64 parent = it->parent;
 	int ret = 0, e;
 
-	if (it->op != NEXUS_IDX_EV_DELETE && it->inode &&
-	    !nexus_same_volume(it->inode, root)) {
+	if (it->inode && !nexus_same_volume(it->inode, root)) {
 		LIST_HEAD(local);
 		bool have = false;
 
@@ -2447,9 +2444,14 @@ static int idx_q_apply(struct inode *root, struct idx_qitem *it,
 	}
 
 	if (it->op == NEXUS_IDX_EV_DELETE) {
-		/* The gone inode's subvolume is unknown: a rebuild decides. */
-		if (nexus_inode_is_btrfs(root)) {
-			nexus_index_mark_dirty(root);
+		/* root is the parent's subvolume when the event carried the
+		 * parent; a subvolume root (ino 256) lives in another one. */
+		if (nexus_inode_is_btrfs(root) &&
+		    (!it->inode || it->ino == 256)) {
+			if (it->inode)
+				nexus_index_mark_dirty(root);
+			else
+				nexus_index_mark_dirty_all(root);
 			return 0;
 		}
 		if (!*have_names) {
@@ -2525,7 +2527,7 @@ static void idx_q_drain(struct super_block *sb, struct list_head *batch)
 	}
 	idx_names_free(&names);
 	if (err && root)
-		nexus_index_mark_dirty(root);
+		nexus_index_mark_dirty_all(root);
 }
 
 static void idx_q_work_fn(struct work_struct *work)
@@ -2598,7 +2600,7 @@ static int __nexus_index_content_update(struct inode *inode, const char *index_n
 		return ret;
 	{
 		struct path mp;
-		int mret = kern_path(marker_path, 0, &mp);
+		int mret = idx_store_path(marker_path, 0, &mp);
 
 		if (mret)
 			return (mret == -ENOENT) ? 0 : mret;
@@ -2701,7 +2703,7 @@ static int __nexus_index_content_remove(struct inode *volume_root, const char *i
 		return ret;
 	{
 		struct path mp;
-		int mret = kern_path(marker_path, 0, &mp);
+		int mret = idx_store_path(marker_path, 0, &mp);
 
 		if (mret)
 			return (mret == -ENOENT) ? 0 : mret;
@@ -2771,7 +2773,7 @@ static int __nexus_index_tree_apply_put(struct inode *inode, const char *index_n
 		return ret;
 	{
 		struct path mp;
-		int mret = kern_path(marker_path, 0, &mp);
+		int mret = idx_store_path(marker_path, 0, &mp);
 
 		if (mret)
 			return (mret == -ENOENT) ? 0 : mret;
@@ -2908,7 +2910,7 @@ static u64 __nexus_index_content_size(struct inode *volume_root, const char *ind
 	{
 		struct path p;
 
-		ret = kern_path(data_path, 0, &p);
+		ret = idx_store_path(data_path, 0, &p);
 		if (ret == 0) {
 			dataf = dentry_open(&p, O_RDONLY | O_CLOEXEC,
 					    current_cred());
@@ -2990,19 +2992,27 @@ static int idx_enum_bridge_emit(const u8 *key, u32 key_len,
 	return 0;
 }
 
-/* Dirty state is per volume, as a generation pair: a foreign mutation
- * bumps dirty_gen, a clean rebuild batch that started at G sets
- * clean_gen = G. A state exists only while its volume is dirty or
- * rebuilding. */
+/* Dirty state is per volume (superblock, plus the subvolume on btrfs), as
+ * a generation pair: a foreign mutation bumps dirty_gen, a clean rebuild
+ * batch that started at G sets clean_gen = G. A change whose subvolume
+ * cannot be resolved (atomic context) bumps dirty_gen of the superblock's
+ * IDX_SUBVOL_ALL record instead; each volume state keeps in ack_all the
+ * value its rebuild started from and is dirty while that differs. A state
+ * exists only while its volume is dirty or rebuilding, or once the
+ * superblock record exists (it holds ack_all). */
+#define IDX_SUBVOL_ALL	((u64)-1)
+
 struct idx_vol_state {
 	struct list_head	list;
 	struct super_block	*sb;
+	u64			subvol;
 	int			dirty_gen;
 	int			clean_gen;
 	int			batch_gen;
+	int			ack_all;
+	int			batch_all;
 	int			inflight;
 	bool			failed;
-	bool			tainted;	/* btrfs: foreign change */
 };
 
 static LIST_HEAD(idx_vol_states);
@@ -3019,27 +3029,74 @@ static void idx_dirty_work_fn(struct work_struct *work);
 static DECLARE_WORK(idx_dirty_work, idx_dirty_work_fn);
 
 /* Caller holds idx_vol_lock. */
-static struct idx_vol_state *idx_vol_find(struct super_block *sb)
+static struct idx_vol_state *idx_vol_find(struct super_block *sb, u64 subvol)
 {
 	struct idx_vol_state *vs;
 
 	list_for_each_entry(vs, &idx_vol_states, list)
-		if (vs->sb == sb)
+		if (vs->sb == sb && vs->subvol == subvol)
 			return vs;
 	return NULL;
 }
 
+/* Caller holds idx_vol_lock. */
+static int idx_vol_all_gen(struct super_block *sb)
+{
+	struct idx_vol_state *vs = idx_vol_find(sb, IDX_SUBVOL_ALL);
+
+	return vs ? vs->dirty_gen : 0;
+}
+
+static bool idx_vs_dirty(const struct idx_vol_state *vs, int all)
+{
+	return all != (vs ? vs->ack_all : 0) ||
+	       (vs && vs->dirty_gen != vs->clean_gen);
+}
+
+/* The key of an inode's volume state. May sleep. */
+static int idx_vol_key(struct inode *inode, u64 *subvol)
+{
+	*subvol = 0;
+	if (!nexus_inode_is_btrfs(inode))
+		return 0;
+	return nexus_inode_subvol(inode, subvol);
+}
+
 static void idx_vol_state_drop(struct super_block *sb)
 {
-	struct idx_vol_state *vs;
+	struct idx_vol_state *vs, *tmp;
+	LIST_HEAD(drop);
 	unsigned long flags;
 
 	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(sb);
-	if (vs)
-		list_del(&vs->list);
+	list_for_each_entry_safe(vs, tmp, &idx_vol_states, list)
+		if (vs->sb == sb)
+			list_move(&vs->list, &drop);
 	spin_unlock_irqrestore(&idx_vol_lock, flags);
-	kfree(vs);
+	list_for_each_entry_safe(vs, tmp, &drop, list) {
+		list_del(&vs->list);
+		kfree(vs);
+	}
+}
+
+/* Drops the pending kicks of a superblock going away. */
+static void idx_kicks_purge(struct super_block *sb)
+{
+	struct idx_kick *k, *tmp;
+	LIST_HEAD(drop);
+	unsigned long flags;
+
+	spin_lock_irqsave(&idx_kicks_lock, flags);
+	list_for_each_entry_safe(k, tmp, &idx_kicks, list)
+		if (k->vol->i_sb == sb)
+			list_move(&k->list, &drop);
+	spin_unlock_irqrestore(&idx_kicks_lock, flags);
+	list_for_each_entry_safe(k, tmp, &drop, list) {
+		list_del(&k->list);
+		iput(k->vol);
+		kfree(k);
+	}
+	flush_work(&idx_dirty_work);
 }
 
 /* One pending kick per volume; callable from atomic context. */
@@ -3087,9 +3144,9 @@ static void idx_dirty_kick(struct inode *inode)
 
 /* Find or create the state. Caller holds idx_vol_lock. NULL on allocation
  * failure. */
-static struct idx_vol_state *idx_vol_get(struct super_block *sb)
+static struct idx_vol_state *idx_vol_get(struct super_block *sb, u64 subvol)
 {
-	struct idx_vol_state *vs = idx_vol_find(sb);
+	struct idx_vol_state *vs = idx_vol_find(sb, subvol);
 
 	if (vs)
 		return vs;
@@ -3097,49 +3154,83 @@ static struct idx_vol_state *idx_vol_get(struct super_block *sb)
 	if (!vs)
 		return NULL;
 	vs->sb = sb;
+	vs->subvol = subvol;
 	list_add(&vs->list, &idx_vol_states);
 	return vs;
 }
 
-void nexus_index_mark_dirty(struct inode *inode)
+static void idx_mark_dirty_key(struct inode *inode, u64 subvol)
 {
 	struct idx_vol_state *vs;
 	unsigned long flags;
 
-	if (!inode || !inode->i_sb)
-		return;
 	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_get(inode->i_sb);
-	if (vs) {
+	vs = idx_vol_get(inode->i_sb, subvol);
+	if (vs)
 		vs->dirty_gen++;
-		/* A rebuild covers the superblock root's subvolume only. */
-		vs->tainted = nexus_inode_is_btrfs(inode);
-	}
 	spin_unlock_irqrestore(&idx_vol_lock, flags);
 	/* No state: the volume cannot be tracked, but the kick still repairs it. */
 	idx_dirty_kick(inode);
+}
+
+/* May sleep. */
+void nexus_index_mark_dirty(struct inode *inode)
+{
+	u64 subvol;
+
+	if (!inode || !inode->i_sb)
+		return;
+	if (idx_vol_key(inode, &subvol))
+		subvol = IDX_SUBVOL_ALL;
+	idx_mark_dirty_key(inode, subvol);
+}
+
+/* Every volume of the superblock; callable from atomic context. */
+void nexus_index_mark_dirty_all(struct inode *inode)
+{
+	if (!inode || !inode->i_sb)
+		return;
+	idx_mark_dirty_key(inode, IDX_SUBVOL_ALL);
+}
+
+/* Any volume of the superblock has a change not yet rebuilt. */
+static bool idx_vol_state_dirty(struct super_block *sb)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+	bool dirty = false;
+	int all;
+
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	all = idx_vol_all_gen(sb);
+	list_for_each_entry(vs, &idx_vol_states, list) {
+		if (vs->sb != sb)
+			continue;
+		if (vs->subvol == IDX_SUBVOL_ALL ? vs->dirty_gen != 0 :
+		    idx_vs_dirty(vs, all)) {
+			dirty = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	return dirty;
 }
 
 bool nexus_index_is_dirty(struct inode *inode)
 {
 	struct idx_vol_state *vs;
 	unsigned long flags;
-	bool dirty = false;
-	bool tainted = false;
+	bool dirty;
+	u64 subvol;
 
 	if (!inode || !inode->i_sb)
 		return false;
+	if (idx_vol_key(inode, &subvol))
+		return idx_vol_state_dirty(inode->i_sb);
 	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(inode->i_sb);
-	if (vs) {
-		dirty = vs->dirty_gen != vs->clean_gen;
-		tainted = vs->tainted;
-	}
+	vs = idx_vol_find(inode->i_sb, subvol);
+	dirty = idx_vs_dirty(vs, idx_vol_all_gen(inode->i_sb));
 	spin_unlock_irqrestore(&idx_vol_lock, flags);
-	/* Rebuilds skip the other subvolumes: their index stays suspect. */
-	if (!dirty && tainted && inode->i_sb->s_root &&
-	    !nexus_same_volume(inode, d_inode(inode->i_sb->s_root)))
-		dirty = true;
 	return dirty;
 }
 
@@ -3148,23 +3239,31 @@ static void idx_dirty_settle(struct inode *vol)
 {
 	struct idx_vol_state *vs;
 	unsigned long flags;
-	bool dirty = false;
+	bool dirty, rekick;
+	u64 subvol;
+	int all;
 
+	if (idx_vol_key(vol, &subvol))
+		return;
 	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(vol->i_sb);
+	vs = idx_vol_find(vol->i_sb, subvol);
 	if (!vs || vs->inflight != 0 || vs->failed) {
 		spin_unlock_irqrestore(&idx_vol_lock, flags);
 		return;
 	}
+	all = idx_vol_all_gen(vol->i_sb);
 	if (vs->batch_gen - vs->clean_gen > 0)
 		vs->clean_gen = vs->batch_gen;
-	dirty = vs->dirty_gen != vs->clean_gen;
-	if (!dirty && !vs->tainted) {
+	vs->ack_all = vs->batch_all;
+	dirty = idx_vs_dirty(vs, all);
+	/* Other subvolumes may not have seen the superblock-wide change. */
+	rekick = dirty || (all != 0 && nexus_inode_is_btrfs(vol));
+	if (!dirty && all == 0) {
 		list_del(&vs->list);
 		kfree(vs);
 	}
 	spin_unlock_irqrestore(&idx_vol_lock, flags);
-	if (dirty)
+	if (rekick)
 		idx_dirty_kick(vol);
 }
 
@@ -3172,9 +3271,12 @@ void nexus_index_rebuild_begin(struct inode *vol)
 {
 	struct idx_vol_state *vs;
 	unsigned long flags;
+	u64 subvol;
 
+	if (idx_vol_key(vol, &subvol))
+		return;
 	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_get(vol->i_sb);
+	vs = idx_vol_get(vol->i_sb, subvol);
 	if (vs)
 		vs->inflight++;
 	spin_unlock_irqrestore(&idx_vol_lock, flags);
@@ -3184,9 +3286,12 @@ void nexus_index_rebuild_end(struct inode *vol, bool ok)
 {
 	struct idx_vol_state *vs;
 	unsigned long flags;
+	u64 subvol;
 
+	if (idx_vol_key(vol, &subvol))
+		return;
 	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(vol->i_sb);
+	vs = idx_vol_find(vol->i_sb, subvol);
 	if (vs) {
 		if (!ok)
 			vs->failed = true;
@@ -3238,20 +3343,6 @@ static bool idx_rebuild_all_actor(struct dir_context *ctx, const char *dname,
 	return true;
 }
 
-static bool idx_vol_state_dirty(struct super_block *sb)
-{
-	struct idx_vol_state *vs;
-	unsigned long flags;
-	bool dirty = false;
-
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(sb);
-	if (vs)
-		dirty = vs->dirty_gen != vs->clean_gen;
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
-	return dirty;
-}
-
 /* root is the volume's own path, or NULL when the caller has none: the
  * rebuild then waits in the registry for an operation that does. */
 static void idx_rebuild_volume(struct inode *vol, const struct path *root)
@@ -3280,11 +3371,15 @@ static void idx_rebuild_volume(struct inode *vol, const struct path *root)
 	{
 		struct idx_vol_state *vs;
 		unsigned long flags;
+		u64 subvol;
 
+		if (idx_vol_key(vol, &subvol))
+			goto out;
 		spin_lock_irqsave(&idx_vol_lock, flags);
-		vs = idx_vol_get(vol->i_sb);
+		vs = idx_vol_get(vol->i_sb, subvol);
 		if (vs) {
 			vs->batch_gen = vs->dirty_gen;
+			vs->batch_all = idx_vol_all_gen(vol->i_sb);
 			vs->failed = false;
 		}
 		spin_unlock_irqrestore(&idx_vol_lock, flags);
@@ -3306,12 +3401,15 @@ static void idx_rebuild_volume(struct inode *vol, const struct path *root)
 	{
 		struct idx_rebuild_name *n, *tmp;
 		char *data = kmalloc(IDX_PATH_MAX, GFP_KERNEL);
+		bool off = nexus_volume_policy(vol) &
+			   NEXUS_VOLUME_POLICY_INDEX_OFF;
 
 		list_for_each_entry_safe(n, tmp, &ra->names, node) {
 			if (data && !idx_build_data_path(uuid, n->name, data,
 							 IDX_PATH_MAX)) {
 				(void)idx_store_dirty_set(data);
-				if (idx_store_rebuild_queue(ra->root, n->name,
+				if (!off &&
+				    idx_store_rebuild_queue(ra->root, n->name,
 							    data) == 0)
 					ra->queued++;
 			}
@@ -3348,6 +3446,257 @@ static void idx_dirty_work_fn(struct work_struct *work)
 		iput(k->vol);
 		kfree(k);
 	}
+}
+
+static u64 idx_path_size(const char *path)
+{
+	struct path p;
+	struct kstat st;
+	u64 sz = 0;
+
+	if (idx_store_path(path, 0, &p))
+		return 0;
+	if (!vfs_getattr(&p, &st, STATX_SIZE, AT_STATX_SYNC_AS_STAT))
+		sz = st.size;
+	path_put(&p);
+	return sz;
+}
+
+/* Entry count and store size of one index; the data file is only opened
+ * when it exists, since opening formats a missing one. */
+static void idx_stat_store(struct inode *vol, const char *uuid,
+			   const char *name, u32 type,
+			   struct nexus_index_stat2 *r)
+{
+	char data[IDX_PATH_MAX];
+	char jnl[IDX_PATH_MAX];
+	struct idx_content_lock *lk;
+	struct {
+		struct idxo_tree tree;
+		struct idxo_ops ops;
+	} *t;
+	struct file *f;
+	struct path p;
+	u64 dsz;
+	size_t n;
+
+	if (idx_build_data_path(uuid, name, data, sizeof(data)))
+		return;
+	dsz = idx_path_size(data);
+	r->store_bytes = dsz;
+	n = strlen(data);
+	if (n > strlen(IDX_DATA_SUFFIX) &&
+	    n - strlen(IDX_DATA_SUFFIX) + 5 <= sizeof(jnl)) {
+		memcpy(jnl, data, n - strlen(IDX_DATA_SUFFIX));
+		strcpy(jnl + n - strlen(IDX_DATA_SUFFIX), ".jnl");
+		r->store_bytes += idx_path_size(jnl);
+	}
+
+	if (idx_store_dirty_exists(data))
+		r->state = NEXUS_INDEX_DIRTY;
+	if (nexus_index_is_dirty(vol))
+		r->state = NEXUS_INDEX_DIRTY;
+
+	lk = idx_content_lock_get(data);
+	if (!lk)
+		return;
+	if (lk->rebuild_queued)
+		r->state = NEXUS_INDEX_REBUILDING;
+	if (dsz && !idx_store_path(data, 0, &p)) {
+		path_put(&p);
+		t = kzalloc(sizeof(*t), GFP_KERNEL);
+		if (t) {
+			down_read(&lk->rwsem);
+			if (!idx_tree_open(data, false, type, &t->tree,
+					   &t->ops, &f)) {
+				r->entries = t->tree.super.entry_count;
+				fput(f);
+			}
+			up_read(&lk->rwsem);
+			kfree(t);
+		}
+	}
+	idx_content_lock_put(lk);
+}
+
+static long idx_stat_common(unsigned long arg, bool v2)
+{
+	struct nexus_index_stat2 req2;
+	struct nexus_index_stat req;
+	struct file *target_file;
+	struct inode *inode;
+	char uuid[UUID_STR_LEN];
+	struct path mpath;
+	struct kstat kst;
+	__u32 le_val;
+	ssize_t xret;
+	struct cred *c;
+	const struct cred *old;
+	bool admin;
+	int ret;
+
+	if (copy_from_user(v2 ? (void *)&req2 : (void *)&req,
+			   (void __user *)arg, v2 ? sizeof(req2) : sizeof(req)))
+		return -EFAULT;
+	if (v2)
+		req = req2.base;
+	memset(&req2, 0, sizeof(req2));
+
+	req.name[sizeof(req.name) - 1] = '\0';
+
+	ret = validate_index_name(req.name);
+	if (ret < 0)
+		return ret;
+
+	ret = resolve_target(req.target_fd, &target_file, &inode, uuid);
+	if (ret)
+		return ret;
+
+	ret = check_index_caps(inode, false);
+	if (ret)
+		goto out_fput;
+
+	/* Caller identity before the store creds replace fsuid. */
+	admin = idx_caller_is_admin();
+	c = idx_store_creds(&old);
+	if (!c) {
+		ret = -ENOMEM;
+		goto out_fput;
+	}
+	ret = idx_migrate_volume(uuid);
+	if (ret)
+		goto out_creds;
+
+	ret = idx_find_marker(uuid, req.name, &mpath);
+	if (ret)
+		goto out_creds;
+
+	xret = vfs_getxattr(&nop_mnt_idmap, mpath.dentry, IDX_XATTR_TYPE,
+			    &le_val, sizeof(le_val));
+	if (xret < 0) {
+		ret = (int)xret;
+		goto out_path;
+	}
+	req.type = le32_to_cpu(le_val);
+
+	xret = vfs_getxattr(&nop_mnt_idmap, mpath.dentry, IDX_XATTR_FLAGS,
+			    &le_val, sizeof(le_val));
+	if (xret < 0)
+		req.flags = 0;
+	else
+		req.flags = le32_to_cpu(le_val);
+
+	ret = vfs_getattr(&mpath, &kst, STATX_MTIME | STATX_CTIME,
+			  AT_STATX_SYNC_AS_STAT);
+	if (ret)
+		goto out_path;
+
+	/* The store is shared across users: its size is not theirs to see. */
+	req.size = 0;
+	req.modification_time = (__s64)kst.mtime.tv_sec;
+	req.creation_time     = (__s64)kst.ctime.tv_sec;
+	req.uid               = 0;
+	req.gid               = 0;
+
+	if (v2) {
+		req2.base = req;
+		idx_stat_store(inode, uuid, req.name, req.type, &req2);
+		if (!admin) {
+			req2.entries = 0;
+			req2.store_bytes = 0;
+		}
+		if (copy_to_user((void __user *)arg, &req2, sizeof(req2))) {
+			ret = -EFAULT;
+			goto out_path;
+		}
+	} else if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
+		ret = -EFAULT;
+		goto out_path;
+	}
+	ret = 0;
+
+out_path:
+	path_put(&mpath);
+out_creds:
+	idx_store_creds_put(c, old);
+out_fput:
+	fput(target_file);
+	return ret;
+}
+
+/* Queue a rebuild of one index, or of every index of the volume when
+ * the name is empty. The dirty marker is set first, so a crash before
+ * the worker ends still leaves the index flagged. */
+long nexus_index_ioctl_rebuild(unsigned long arg)
+{
+	struct nexus_index_rebuild req;
+	struct file *target_file;
+	struct inode *inode;
+	char uuid[UUID_STR_LEN];
+	struct path vp, mpath;
+	const struct cred *old;
+	struct cred *c;
+	char *data;
+	int ret;
+
+	if (!idx_caller_is_admin())
+		return -EPERM;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	req.name[sizeof(req.name) - 1] = '\0';
+	if (req.name[0]) {
+		ret = validate_index_name(req.name);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = resolve_target(req.target_fd, &target_file, &inode, uuid);
+	if (ret)
+		return ret;
+	ret = check_index_caps(inode, true);
+	if (ret)
+		goto out_fput;
+	if (!idx_full_vol_path(target_file, &vp)) {
+		ret = -EXDEV;
+		goto out_fput;
+	}
+
+	if (!req.name[0]) {
+		idx_rebuild_volume(inode, &vp);
+		ret = 0;
+		goto out_fput;
+	}
+
+	data = kmalloc(IDX_PATH_MAX, GFP_KERNEL);
+	if (!data) {
+		ret = -ENOMEM;
+		goto out_fput;
+	}
+	c = idx_store_creds(&old);
+	if (!c) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	ret = idx_migrate_volume(uuid);
+	if (ret)
+		goto out_creds;
+	ret = idx_find_marker(uuid, req.name, &mpath);
+	if (ret)
+		goto out_creds;
+	path_put(&mpath);
+	ret = idx_build_data_path(uuid, req.name, data, IDX_PATH_MAX);
+	if (ret)
+		goto out_creds;
+	ret = idx_store_dirty_set(data);
+	if (!ret)
+		ret = idx_store_rebuild_queue(&vp, req.name, data);
+out_creds:
+	idx_store_creds_put(c, old);
+out_free:
+	kfree(data);
+out_fput:
+	fput(target_file);
+	return ret;
 }
 
 static int __nexus_index_enum_body(struct inode *volume_root, const char *index_name,
@@ -3543,6 +3892,17 @@ static int idx_visible_adopt(struct inode *inode, const char *index_name)
 	return ret;
 }
 
+/* Outside the store context the change is re-applied by the worker. */
+static void idx_defer_xattr(struct inode *inode, const char *index_name,
+			    u64 parent_ino)
+{
+	char xn[XATTR_NAME_MAX + 1];
+
+	if (nexus_xattr_build(index_name, strlen(index_name), xn, sizeof(xn)))
+		return;
+	nexus_index_event(inode, NEXUS_IDX_EV_XATTR, parent_ino, NULL, xn);
+}
+
 int nexus_index_content_update(struct inode *inode, const char *index_name,
 			       u64 node_ino, u64 parent_ino,
 			       const void *value, size_t value_len,
@@ -3553,9 +3913,12 @@ int nexus_index_content_update(struct inode *inode, const char *index_name,
 	int ret;
 
 	if (!idx_store_ctx_ok()) {
-		nexus_index_mark_dirty(inode);
+		idx_defer_xattr(inode, index_name, parent_ino);
 		return 0;
 	}
+	/* The stale marker was set when the index went off. */
+	if (nexus_volume_policy(inode) & NEXUS_VOLUME_POLICY_INDEX_OFF)
+		return 0;
 	c = idx_store_creds(&old);
 	if (!c)
 		return -ENOMEM;
@@ -3574,9 +3937,11 @@ int nexus_index_content_remove(struct inode *volume_root,
 	int ret;
 
 	if (!idx_store_ctx_ok()) {
-		nexus_index_mark_dirty(volume_root);
+		idx_defer_xattr(volume_root, index_name, 0);
 		return 0;
 	}
+	if (nexus_volume_policy(volume_root) & NEXUS_VOLUME_POLICY_INDEX_OFF)
+		return 0;
 	c = idx_store_creds(&old);
 	if (!c)
 		return -ENOMEM;
