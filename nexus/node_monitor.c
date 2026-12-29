@@ -339,51 +339,62 @@ static struct dentry *nm_parent_dentry_for_check(struct inode *dir,
 	return NULL;
 }
 
+/* Child vrefs are shared by every mark on the same directory: one entry
+ * per (device, directory inode, name), held while any such mark lives. */
+struct nm_child_dir {
+	struct hlist_node hash;
+	dev_t            device;
+	ino_t            ino;
+	unsigned int     nmarks;	/* marks joined to this directory */
+	struct list_head entries;
+};
+
 struct nm_child_vref {
 	struct list_head list;
 	struct hlist_node hash;
-	const void      *mark;
+	struct nm_child_dir *dir;
 	/* Keyed by name, not (dev,ino): overlayfs copy-up changes the backing
 	 * i_ino (squashfs-lower → tmpfs-upper) but not the name. */
 	char             name[NAME_MAX + 1];
 	int32_t          vref_id;
 };
 
-/* Child vrefs of every mark by (mark, name). Nests inside
- * children_vrefs_lock. */
+/* Guards both tables, every dir's entries and nmarks, and the marks' cdir
+ * and cdir_dead. Never held across a vref drop (those sleep). */
 #define NM_CHILD_HASH_BITS 12
 static DEFINE_HASHTABLE(nm_child_names, NM_CHILD_HASH_BITS);
+static DEFINE_HASHTABLE(nm_child_dirs, 8);
 static DEFINE_SPINLOCK(nm_child_names_lock);
 
-static u32 nm_child_key(const void *mark, const char *name)
+static u32 nm_child_key(const void *dir, const char *name)
 {
-	return full_name_hash(mark, name, strlen(name));
+	return full_name_hash(dir, name, strlen(name));
 }
 
 /* Caller holds nm_child_names_lock. */
-static struct nm_child_vref *nm_child_find(const void *mark, const char *name)
+static struct nm_child_dir *nm_cdir_find(dev_t device, ino_t ino)
 {
-	struct nm_child_vref *e;
+	struct nm_child_dir *d;
 
-	hash_for_each_possible(nm_child_names, e, hash,
-			nm_child_key(mark, name)) {
-		if (e->mark == mark && strcmp(e->name, name) == 0)
-			return e;
+	hash_for_each_possible(nm_child_dirs, d, hash, (u32)(ino ^ device)) {
+		if (d->device == device && d->ino == ino)
+			return d;
 	}
 	return NULL;
 }
 
-/* Moves every child of @list off the name hash and onto @to. Caller holds
- * the mark's children_vrefs_lock. */
-static void nm_child_unhash_all(struct list_head *list, struct list_head *to)
+/* Caller holds nm_child_names_lock. */
+static struct nm_child_vref *nm_child_find(const struct nm_child_dir *dir,
+	const char *name)
 {
 	struct nm_child_vref *e;
 
-	spin_lock(&nm_child_names_lock);
-	list_for_each_entry(e, list, list)
-		hash_del(&e->hash);
-	spin_unlock(&nm_child_names_lock);
-	list_splice_init(list, to);
+	hash_for_each_possible(nm_child_names, e, hash,
+			nm_child_key(dir, name)) {
+		if (e->dir == dir && strcmp(e->name, name) == 0)
+			return e;
+	}
+	return NULL;
 }
 
 struct nm_stat_snap {
@@ -422,8 +433,9 @@ struct nexus_mark {
 	 * pin child vrefs across moves. Pins the mount (accepted trade). */
 	struct vfsmount *mnt;
 
-	struct list_head children_vrefs;
-	spinlock_t       children_vrefs_lock;
+	/* Shared child-vref directory; both under nm_child_names_lock. */
+	struct nm_child_dir *cdir;
+	bool             cdir_dead;
 
 	/* Write-dirty bit. Set by FS_MODIFY, cleared on FS_CLOSE_WRITE emit, so
 	 * a writable open that wrote nothing (attr access) sends no
@@ -539,30 +551,45 @@ static void nm_notif_release(struct deferred_notification *notif)
 	kfree(notif);
 }
 
-// Global dispatch queue. fsnotify callbacks enqueue here and return
-// immediately; a workqueue drains and writes to ports from kthread
-// context, so we never block the FS-syscall thread on nexus_main_lock
-// or a full receiver port.
-static LIST_HEAD(nm_dispatch_queue);
-static DEFINE_SPINLOCK(nm_dispatch_lock);
+// Sharded dispatch queues. fsnotify callbacks enqueue on the shard of the
+// target port and return immediately; one work item per shard drains and
+// writes to ports from kthread context, so we never block the FS-syscall
+// thread on nexus_main_lock or a full receiver port. A port always maps to
+// the same shard, which keeps its messages in order.
+#define NM_SHARD_BITS	2
+#define NM_SHARDS		(1 << NM_SHARD_BITS)
+
+struct nm_shard {
+	struct list_head	queue;
+	struct list_head	lost;
+	spinlock_t			lock;
+	DECLARE_HASHTABLE(receivers, 6);
+	struct work_struct	work;
+};
+static struct nm_shard nm_shards[NM_SHARDS];
+
+static inline struct nm_shard *nm_shard_of(port_id port)
+{
+	return &nm_shards[hash_32((u32)port, NM_SHARD_BITS)];
+}
 
 /* Notifications not yet written to their port, queued or held, counted per
  * port from queue time. A port past NM_PORT_PENDING_MAX loses its new ones
- * and its handlers get B_WATCH_OVERFLOWED. Past NM_PENDING_MAX for all ports
- * together, only ports holding more than NM_PORT_FAIR lose theirs, so ports
- * that are never read cannot cut off the others. Under nm_dispatch_lock. */
+ * and its handlers get B_WATCH_OVERFLOWED. NM_PENDING_MAX bounds all ports
+ * together; held messages have their own, lower bound (NM_HELD_MAX), so
+ * ports that are never read cannot use it up. Under nm_budget_lock. */
 struct nm_port_budget {
 	struct hlist_node	hash;
 	port_id				port;
 	unsigned int		pending;
 };
 #define NM_PORT_PENDING_MAX	16384
-#define NM_PENDING_MAX		32768
-#define NM_PORT_FAIR		1024
+#define NM_PENDING_MAX		65536
 static DEFINE_HASHTABLE(nm_budgets, 6);
 static unsigned int nm_pending;
+static DEFINE_SPINLOCK(nm_budget_lock);
 
-/* Caller holds nm_dispatch_lock. */
+/* Caller holds nm_budget_lock. */
 static struct nm_port_budget *nm_budget_charge(port_id port)
 {
 	struct nm_port_budget *b;
@@ -578,9 +605,7 @@ static struct nm_port_budget *nm_budget_charge(port_id port)
 	b->pending = 0;
 	hash_add(nm_budgets, &b->hash, port);
 found:
-	if (b->pending >= NM_PORT_PENDING_MAX
-			|| (nm_pending >= NM_PENDING_MAX
-				&& b->pending >= NM_PORT_FAIR))
+	if (b->pending >= NM_PORT_PENDING_MAX || nm_pending >= NM_PENDING_MAX)
 		return NULL;
 	b->pending++;
 	nm_pending++;
@@ -593,54 +618,98 @@ static void nm_budget_release(struct nm_port_budget *b)
 
 	if (b == NULL)
 		return;
-	spin_lock_irqsave(&nm_dispatch_lock, flags);
+	spin_lock_irqsave(&nm_budget_lock, flags);
 	nm_pending--;
 	if (--b->pending == 0) {
 		hash_del(&b->hash);
 		kfree(b);
 	}
-	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+	spin_unlock_irqrestore(&nm_budget_lock, flags);
 }
 
-/* Handlers whose notification the budget dropped, for the worker. */
+/* Handlers whose notification the budget dropped, for the shard worker. */
 struct nm_lost {
 	struct list_head list;
 	port_id port;
 	uint32_t token;
 };
-static LIST_HEAD(nm_lost_queue);
 static struct workqueue_struct *nm_dispatch_wq;
 static void nm_dispatch_work(struct work_struct *w);
-static DECLARE_WORK(nm_dispatch_work_item, nm_dispatch_work);
 
-/* Deferred live-query events share the dispatch work item. */
+/* Deferred live-query events are processed by shard 0's work item. */
 struct nm_query_item {
 	struct list_head		list;
 	struct nexus_query_event	ev;
 };
 static LIST_HEAD(nm_query_queue);
+static DEFINE_SPINLOCK(nm_query_lock);
 static unsigned int nm_query_depth;
 #define NM_QUERY_MAX_DEPTH 2048
 static void send_queued_notifications(void);
+static void nm_kick_shard(struct nm_shard *s);
 
+/* Records that @token on @port lost a notification, for the shard worker. */
+static void nm_record_lost(port_id port, uint32_t token)
+{
+	struct nm_shard *s = nm_shard_of(port);
+	struct nm_lost *lost;
+	unsigned long flags;
+	bool recorded = false;
+
+	spin_lock_irqsave(&s->lock, flags);
+	list_for_each_entry(lost, &s->lost, list) {
+		if (lost->port == port && lost->token == token) {
+			recorded = true;
+			break;
+		}
+	}
+	if (!recorded) {
+		lost = kmalloc(sizeof(*lost), GFP_ATOMIC);
+		if (lost != NULL) {
+			lost->port = port;
+			lost->token = token;
+			list_add_tail(&lost->list, &s->lost);
+			recorded = true;
+		}
+	}
+	spin_unlock_irqrestore(&s->lock, flags);
+
+	if (!recorded)
+		nm_warn("port %d: notification lost\n", port);
+	else
+		nm_kick_shard(s);
+}
+
+/* The budget is charged before anything is taken, so a dropped
+ * notification releases nothing here. */
 static void queue_notification_checked(struct kmsg_builder *msg,
 	port_id port, uint32_t token, const struct cred *cred,
 	struct mnt_idmap *idmap, enum nm_check_kind kind,
 	struct dentry *dir, struct dentry *node)
 {
 	struct deferred_notification *notif;
+	struct nm_port_budget *budget;
+	struct nm_shard *s = nm_shard_of(port);
 	unsigned long flags;
-	bool over_cap;
+
+	spin_lock_irqsave(&nm_budget_lock, flags);
+	budget = nm_budget_charge(port);
+	spin_unlock_irqrestore(&nm_budget_lock, flags);
+	if (budget == NULL) {
+		nm_record_lost(port, token);
+		return;
+	}
 
 	notif = kmalloc(sizeof(*notif), GFP_ATOMIC);
 	if (!notif) {
-		nm_err("failed to allocate deferred notification\n");
+		nm_budget_release(budget);
+		nm_record_lost(port, token);
 		return;
 	}
 
 	notif->port = port;
 	notif->token = token;
-	notif->budget = NULL;
+	notif->budget = budget;
 	notif->size = msg->size;
 	notif->cred = NULL;
 	notif->idmap = idmap;
@@ -663,41 +732,10 @@ static void queue_notification_checked(struct kmsg_builder *msg,
 	nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
 		nm_vref_acquire_op, NULL);
 
-	spin_lock_irqsave(&nm_dispatch_lock, flags);
-	notif->budget = nm_budget_charge(port);
-	over_cap = notif->budget == NULL;
-	if (!over_cap)
-		list_add_tail(&notif->list, &nm_dispatch_queue);
-	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
-
-	if (over_cap) {
-		struct nm_lost *lost;
-		bool recorded = false;
-
-		spin_lock_irqsave(&nm_dispatch_lock, flags);
-		list_for_each_entry(lost, &nm_lost_queue, list) {
-			if (lost->port == port && lost->token == token) {
-				recorded = true;
-				break;
-			}
-		}
-		if (!recorded) {
-			lost = kmalloc(sizeof(*lost), GFP_ATOMIC);
-			if (lost != NULL) {
-				lost->port = port;
-				lost->token = token;
-				list_add_tail(&lost->list, &nm_lost_queue);
-				recorded = true;
-			}
-		}
-		spin_unlock_irqrestore(&nm_dispatch_lock, flags);
-
-		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-			nm_vref_drop_op, NULL);
-		nm_notif_release(notif);
-		if (!recorded)
-			nm_warn("port %d: notification lost\n", port);
-	}
+	spin_lock_irqsave(&s->lock, flags);
+	list_add_tail(&notif->list, &s->queue);
+	spin_unlock_irqrestore(&s->lock, flags);
+	nm_kick_shard(s);
 }
 
 /* A notification with no listener cred is never delivered: every
@@ -770,13 +808,13 @@ static void nm_queue_query_event(u32 opcode, dev_t device,
 	ihold(inode);
 	strscpy(item->ev.name, name ? name : "", sizeof(item->ev.name));
 
-	spin_lock_irqsave(&nm_dispatch_lock, flags);
+	spin_lock_irqsave(&nm_query_lock, flags);
 	over_cap = nm_query_depth >= NM_QUERY_MAX_DEPTH;
 	if (!over_cap) {
 		list_add_tail(&item->list, &nm_query_queue);
 		nm_query_depth++;
 	}
-	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+	spin_unlock_irqrestore(&nm_query_lock, flags);
 
 	if (over_cap) {
 		dput(item->ev.dentry);
@@ -788,15 +826,15 @@ static void nm_queue_query_event(u32 opcode, dev_t device,
 		return;
 	}
 
-	send_queued_notifications();
+	nm_kick_shard(&nm_shards[0]);
 }
 
 /* A port that was full when written to. Its messages wait here, in order,
- * and go out when a read makes room; the port's wait queue wakes the worker.
+ * and go out when a read makes room; the port's wait queue wakes the shard.
  * Once the port's budget drops one, the rest are dropped too and every
  * handler that lost one is sent a single B_WATCH_OVERFLOWED. Only the
- * dispatch worker, which never runs twice at once, and module exit after it
- * touch receivers. */
+ * port's shard worker, which never runs twice at once, and module exit after
+ * it touch a receiver. */
 struct nm_receiver {
 	struct hlist_node		hash;
 	port_id					port;
@@ -809,7 +847,10 @@ struct nm_receiver {
 	unsigned int			lost_capacity;
 };
 
-static DEFINE_HASHTABLE(nm_receivers, 6);
+/* Past this many held for all ports, the largest holder in the current
+ * shard is overflowed. */
+#define NM_HELD_MAX		16384
+static atomic_t nm_held = ATOMIC_INIT(0);
 
 /* Drops the vref refs the message holds, returns its budget and frees it. */
 static void nm_notif_done(struct deferred_notification *notif)
@@ -823,7 +864,9 @@ static void nm_notif_done(struct deferred_notification *notif)
 static int nm_room_wake(struct wait_queue_entry *entry, unsigned int mode,
 	int sync, void *key)
 {
-	send_queued_notifications();
+	struct nm_receiver *r = container_of(entry, struct nm_receiver, room);
+
+	nm_kick_shard(nm_shard_of(r->port));
 	return 0;
 }
 
@@ -831,7 +874,7 @@ static struct nm_receiver *nm_receiver_find(port_id port)
 {
 	struct nm_receiver *r;
 
-	hash_for_each_possible(nm_receivers, r, hash, port) {
+	hash_for_each_possible(nm_shard_of(port)->receivers, r, hash, port) {
 		if (r->port == port)
 			return r;
 	}
@@ -840,10 +883,9 @@ static struct nm_receiver *nm_receiver_find(port_id port)
 
 static struct nm_receiver *nm_receiver_create(port_id port)
 {
-	struct nm_receiver *r = kzalloc(sizeof(*r), GFP_KERNEL);
+	struct nm_receiver *r = kzalloc(sizeof(*r),
+		GFP_KERNEL | __GFP_NOFAIL);
 
-	if (r == NULL)
-		return NULL;
 	r->port = port;
 	INIT_LIST_HEAD(&r->waiting);
 	init_waitqueue_func_entry(&r->room, nm_room_wake);
@@ -852,7 +894,7 @@ static struct nm_receiver *nm_receiver_create(port_id port)
 		kfree(r);
 		return NULL;
 	}
-	hash_add(nm_receivers, &r->hash, port);
+	hash_add(nm_shard_of(port)->receivers, &r->hash, port);
 	return r;
 }
 
@@ -864,6 +906,7 @@ static void nm_receiver_drop_waiting(struct nm_receiver *r)
 		list_del(&notif->list);
 		nm_notif_done(notif);
 	}
+	atomic_sub(r->count, &nm_held);
 	r->count = 0;
 }
 
@@ -886,13 +929,10 @@ static void nm_receiver_lose(struct nm_receiver *r, uint32_t token)
 			return;
 	}
 	if (r->lost_count == r->lost_capacity) {
+		/* One entry per handler on the port: small, and a handler left
+		 * untold would keep a stale view. */
 		grown = krealloc_array(r->lost, r->lost_capacity + 8,
-			sizeof(*grown), GFP_KERNEL);
-		if (grown == NULL) {
-			nm_warn("port %d: handler %u not told of lost "
-				"notifications\n", r->port, token);
-			return;
-		}
+			sizeof(*grown), GFP_KERNEL | __GFP_NOFAIL);
 		r->lost = grown;
 		r->lost_capacity += 8;
 	}
@@ -930,6 +970,18 @@ static void nm_receiver_hold(struct nm_receiver *r,
 
 	list_add_tail(&notif->list, &r->waiting);
 	r->count++;
+
+	if (atomic_inc_return(&nm_held) > NM_HELD_MAX) {
+		struct nm_receiver *largest = r, *other;
+		int bucket;
+
+		hash_for_each(nm_shard_of(r->port)->receivers, bucket, other,
+			hash) {
+			if (other->count > largest->count)
+				largest = other;
+		}
+		nm_receiver_overflow(largest);
+	}
 }
 
 static status_t nm_send_overflowed(port_id port, uint32_t token)
@@ -961,6 +1013,7 @@ static void nm_receiver_drain(struct nm_receiver *r)
 			goto gone;
 		list_del(&notif->list);
 		r->count--;
+		atomic_dec(&nm_held);
 		if (status != B_OK)
 			nm_receiver_lose(r, notif->token);
 		nm_notif_done(notif);
@@ -997,7 +1050,7 @@ static void nm_deliver(struct deferred_notification *notif)
 		}
 		r = nm_receiver_create(notif->port);
 		if (r == NULL) {
-			nm_warn("port %d: notification lost\n", notif->port);
+			/* The port went away since the write. */
 			nm_notif_done(notif);
 			return;
 		}
@@ -1029,15 +1082,15 @@ static void nm_port_lost(port_id port, uint32_t token)
 	nm_receiver_lose(r, token);
 }
 
-static void nm_dispatch_lost(void)
+static void nm_dispatch_lost(struct nm_shard *s)
 {
 	struct nm_lost *lost, *tmp;
 	unsigned long flags;
 	LIST_HEAD(todo);
 
-	spin_lock_irqsave(&nm_dispatch_lock, flags);
-	list_splice_init(&nm_lost_queue, &todo);
-	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+	spin_lock_irqsave(&s->lock, flags);
+	list_splice_init(&s->lost, &todo);
+	spin_unlock_irqrestore(&s->lock, flags);
 
 	list_for_each_entry_safe(lost, tmp, &todo, list) {
 		nm_port_lost(lost->port, lost->token);
@@ -1048,6 +1101,7 @@ static void nm_dispatch_lost(void)
 
 static void nm_dispatch_work(struct work_struct *w)
 {
+	struct nm_shard *s = container_of(w, struct nm_shard, work);
 	struct deferred_notification *notif;
 	struct nm_query_item *qitem;
 	struct nm_receiver *r;
@@ -1055,15 +1109,13 @@ static void nm_dispatch_work(struct work_struct *w)
 	unsigned long flags;
 	int bucket;
 
-	(void)w;
-
 	for (;;) {
-		spin_lock_irqsave(&nm_dispatch_lock, flags);
-		notif = list_first_entry_or_null(&nm_dispatch_queue,
+		spin_lock_irqsave(&s->lock, flags);
+		notif = list_first_entry_or_null(&s->queue,
 			struct deferred_notification, list);
 		if (notif)
 			list_del(&notif->list);
-		spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+		spin_unlock_irqrestore(&s->lock, flags);
 		if (!notif)
 			break;
 
@@ -1075,19 +1127,22 @@ static void nm_dispatch_work(struct work_struct *w)
 		nm_deliver(notif);
 	}
 
-	nm_dispatch_lost();
-	hash_for_each_safe(nm_receivers, bucket, tmp, r, hash)
+	nm_dispatch_lost(s);
+	hash_for_each_safe(s->receivers, bucket, tmp, r, hash)
 		nm_receiver_drain(r);
 
+	if (s != &nm_shards[0])
+		return;
+
 	for (;;) {
-		spin_lock_irqsave(&nm_dispatch_lock, flags);
+		spin_lock_irqsave(&nm_query_lock, flags);
 		qitem = list_first_entry_or_null(&nm_query_queue,
 			struct nm_query_item, list);
 		if (qitem) {
 			list_del(&qitem->list);
 			nm_query_depth--;
 		}
-		spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+		spin_unlock_irqrestore(&nm_query_lock, flags);
 		if (!qitem)
 			break;
 
@@ -1097,12 +1152,20 @@ static void nm_dispatch_work(struct work_struct *w)
 	}
 }
 
-static void send_queued_notifications(void)
+static void nm_kick_shard(struct nm_shard *s)
 {
 	struct workqueue_struct *wq = READ_ONCE(nm_dispatch_wq);
 
 	if (wq)
-		queue_work(wq, &nm_dispatch_work_item);
+		queue_work(wq, &s->work);
+}
+
+static void send_queued_notifications(void)
+{
+	int i;
+
+	for (i = 0; i < NM_SHARDS; i++)
+		nm_kick_shard(&nm_shards[i]);
 }
 
 static void nm_tagalong_rehome_queue(struct nexus_mark *mark,
@@ -1244,6 +1307,11 @@ static void dispatch_pending_move_from_only(struct pending_move *pm)
 				| B_WATCH_CHILDREN)))
 			continue;
 
+		if (pm->child_vref_id < 0 || pm->old_dir_vref_id < 0) {
+			nm_record_lost(snap[i].port, snap[i].token);
+			continue;
+		}
+
 		kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
 		kmsg_add_int32(&msg, "opcode", B_ENTRY_MOVED);
 		kmsg_add_uint64(&msg, "device", (uint64_t)pm->old_device);
@@ -1319,23 +1387,72 @@ static void pending_move_flush_work_fn(struct work_struct *work)
 	send_queued_notifications();
 }
 
-/* Drop vref refs before fsnotify_destroy_mark defers nexus_mark_free.
- * Idempotent, nexus_mark_free's later drop is a no-op. */
-static void nexus_mark_drop_vrefs_eagerly(struct nexus_mark *mark)
+/* Caller holds nm_child_names_lock. Joins @mark to its directory's shared
+ * cache, adopting @newdir if none exists (then *newdir is cleared). Returns
+ * NULL if the mark is gone, or if there is no cache and no @newdir. */
+static struct nm_child_dir *nm_cdir_join(struct nexus_mark *mark,
+	struct nm_child_dir **newdir)
+{
+	struct nm_child_dir *dir = mark->cdir;
+
+	if (dir || mark->cdir_dead)
+		return dir;
+	dir = nm_cdir_find(mark->device, mark->inode);
+	if (!dir) {
+		if (!newdir || !*newdir)
+			return NULL;
+		dir = *newdir;
+		*newdir = NULL;
+		dir->device = mark->device;
+		dir->ino = mark->inode;
+		INIT_LIST_HEAD(&dir->entries);
+		hash_add(nm_child_dirs, &dir->hash,
+			(u32)(dir->ino ^ dir->device));
+	}
+	dir->nmarks++;
+	mark->cdir = dir;
+	return dir;
+}
+
+/* Drops this mark's share of the directory cache; the last mark frees the
+ * entries. Idempotent. */
+static void nm_mark_release_child_vrefs(struct nexus_mark *mark)
 {
 	struct nm_child_vref *cv, *cv_tmp;
+	struct nm_child_dir *dir, *free_dir = NULL;
 	LIST_HEAD(to_release);
 	unsigned long flags;
-	int32_t vref_id;
 
-	spin_lock_irqsave(&mark->children_vrefs_lock, flags);
-	nm_child_unhash_all(&mark->children_vrefs, &to_release);
-	spin_unlock_irqrestore(&mark->children_vrefs_lock, flags);
+	spin_lock_irqsave(&nm_child_names_lock, flags);
+	mark->cdir_dead = true;
+	dir = mark->cdir;
+	mark->cdir = NULL;
+	if (dir && --dir->nmarks == 0) {
+		hash_del(&dir->hash);
+		list_for_each_entry_safe(cv, cv_tmp, &dir->entries, list) {
+			hash_del(&cv->hash);
+			list_move(&cv->list, &to_release);
+		}
+		free_dir = dir;
+	}
+	spin_unlock_irqrestore(&nm_child_names_lock, flags);
+
 	list_for_each_entry_safe(cv, cv_tmp, &to_release, list) {
 		list_del(&cv->list);
 		nexus_vref_drop_kernel_ref(cv->vref_id);
 		kfree(cv);
 	}
+	kfree(free_dir);
+}
+
+/* Drop vref refs before fsnotify_destroy_mark defers nexus_mark_free.
+ * Idempotent, nexus_mark_free's later drop is a no-op. */
+static void nexus_mark_drop_vrefs_eagerly(struct nexus_mark *mark)
+{
+	unsigned long flags;
+	int32_t vref_id;
+
+	nm_mark_release_child_vrefs(mark);
 
 	spin_lock_irqsave(&mark->lock, flags);
 	vref_id = mark->vref_id;
@@ -1374,19 +1491,7 @@ static void nexus_mark_free(struct fsnotify_mark *fs_mark)
 	}
 	spin_unlock_irqrestore(&mark->lock, lflags);
 
-	struct nm_child_vref *cv, *cv_tmp;
-	unsigned long cflags;
-	LIST_HEAD(to_release);
-
-	spin_lock_irqsave(&mark->children_vrefs_lock, cflags);
-	nm_child_unhash_all(&mark->children_vrefs, &to_release);
-	spin_unlock_irqrestore(&mark->children_vrefs_lock, cflags);
-
-	list_for_each_entry_safe(cv, cv_tmp, &to_release, list) {
-		list_del(&cv->list);
-		nexus_vref_drop_kernel_ref(cv->vref_id);
-		kfree(cv);
-	}
+	nm_mark_release_child_vrefs(mark);
 
 	kfree(mark->node_path);
 	mark->node_path = NULL;
@@ -1416,6 +1521,7 @@ static void nexus_freeing_mark(struct fsnotify_mark *mark,
 static int32_t nm_mark_lookup_child_vref(struct nexus_mark *mark,
 	const char *name)
 {
+	struct nm_child_dir *dir;
 	struct nm_child_vref *e;
 	int32_t id = -1;
 	unsigned long flags;
@@ -1424,7 +1530,8 @@ static int32_t nm_mark_lookup_child_vref(struct nexus_mark *mark,
 		return -1;
 
 	spin_lock_irqsave(&nm_child_names_lock, flags);
-	e = nm_child_find(mark, name);
+	dir = nm_cdir_join(mark, NULL);
+	e = dir ? nm_child_find(dir, name) : NULL;
 	if (e)
 		id = e->vref_id;
 	spin_unlock_irqrestore(&nm_child_names_lock, flags);
@@ -1543,6 +1650,7 @@ static int32_t nm_mark_get_or_mint_child_vref(struct nexus_mark *mark,
 	struct inode *inode, const char *name)
 {
 	struct nm_child_vref *e, *existing;
+	struct nm_child_dir *dir, *newdir = NULL;
 	unsigned long cflags;
 	int32_t id;
 
@@ -1564,24 +1672,27 @@ static int32_t nm_mark_get_or_mint_child_vref(struct nexus_mark *mark,
 	}
 	strscpy(e->name, name, sizeof(e->name));
 	e->vref_id = id;
-	e->mark = mark;
 
-	spin_lock_irqsave(&mark->children_vrefs_lock, cflags);
-	spin_lock(&nm_child_names_lock);
-	existing = nm_child_find(mark, e->name);
-	if (existing) {
-		int32_t existing_id = existing->vref_id;
+	if (!READ_ONCE(mark->cdir))
+		newdir = kzalloc(sizeof(*newdir), GFP_KERNEL);
 
-		spin_unlock(&nm_child_names_lock);
-		spin_unlock_irqrestore(&mark->children_vrefs_lock, cflags);
+	spin_lock_irqsave(&nm_child_names_lock, cflags);
+	dir = nm_cdir_join(mark, &newdir);
+	existing = dir ? nm_child_find(dir, e->name) : NULL;
+	if (!dir || existing) {
+		int32_t existing_id = existing ? existing->vref_id : -1;
+
+		spin_unlock_irqrestore(&nm_child_names_lock, cflags);
 		nexus_vref_drop_kernel_ref(id);
 		kfree(e);
+		kfree(newdir);
 		return existing_id;
 	}
-	hash_add(nm_child_names, &e->hash, nm_child_key(mark, e->name));
-	spin_unlock(&nm_child_names_lock);
-	list_add(&e->list, &mark->children_vrefs);
-	spin_unlock_irqrestore(&mark->children_vrefs_lock, cflags);
+	e->dir = dir;
+	hash_add(nm_child_names, &e->hash, nm_child_key(dir, e->name));
+	list_add(&e->list, &dir->entries);
+	spin_unlock_irqrestore(&nm_child_names_lock, cflags);
+	kfree(newdir);
 	return id;
 }
 
@@ -1620,23 +1731,24 @@ static inline int32_t nm_dir_vref_for_event(struct nexus_mark *mark,
 static int32_t nm_mark_take_child_vref(struct nexus_mark *mark,
 	const char *name)
 {
-	struct nm_child_vref *e;
+	struct nm_child_dir *dir;
+	struct nm_child_vref *e = NULL;
 	int32_t id = -1;
 	unsigned long flags;
 
 	if (!name || !name[0])
 		return -1;
 
-	spin_lock_irqsave(&mark->children_vrefs_lock, flags);
-	spin_lock(&nm_child_names_lock);
-	e = nm_child_find(mark, name);
+	spin_lock_irqsave(&nm_child_names_lock, flags);
+	dir = nm_cdir_join(mark, NULL);
+	if (dir)
+		e = nm_child_find(dir, name);
 	if (e) {
 		hash_del(&e->hash);
 		list_del(&e->list);
 		id = e->vref_id;
 	}
-	spin_unlock(&nm_child_names_lock);
-	spin_unlock_irqrestore(&mark->children_vrefs_lock, flags);
+	spin_unlock_irqrestore(&nm_child_names_lock, flags);
 	kfree(e);
 
 	return id;
@@ -1796,6 +1908,47 @@ out:
 	return id;
 }
 
+/* A move into a watched directory: B_ENTRY_MOVED for watchers of both
+ * sides, B_ENTRY_CREATED for those that only see the destination. */
+static noinline void nm_queue_moved_to(dev_t device, int32_t from_dir,
+	const char *from_name, int32_t to_dir, const char *name, int32_t child,
+	port_id port, uint32_t token, const struct cred *cred,
+	struct mnt_idmap *idmap, struct dentry *parent,
+	struct dentry *old_parent)
+{
+	char buf[KMSG_BUFFER_SIZE];
+	struct kmsg_builder msg;
+	int64_t sentinel = (int64_t)nexus_volume_sentinel_dev();
+
+	kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
+	kmsg_add_int32(&msg, "opcode", B_ENTRY_MOVED);
+	kmsg_add_uint64(&msg, "device", (uint64_t)device);
+	kmsg_add_int64(&msg, "node device", (int64_t)device);
+	if (from_dir >= 0)
+		kmsg_add_entryref(&msg, "virtual:from directory", sentinel,
+			(int64_t)from_dir, from_name[0] ? from_name : "");
+	kmsg_add_entryref(&msg, "virtual:to directory", sentinel,
+		(int64_t)to_dir, name);
+	kmsg_add_noderef(&msg, "virtual:node", sentinel, (int64_t)child);
+	if (name && name[0])
+		kmsg_add_string(&msg, "name", name);
+	if (from_name[0])
+		kmsg_add_string(&msg, "from name", from_name);
+	queue_notification_checked(&msg, port, token, cred, idmap,
+		NM_CHK_DIR_READ_PAIR, parent, old_parent);
+
+	kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
+	kmsg_add_int32(&msg, "opcode", B_ENTRY_CREATED);
+	kmsg_add_uint64(&msg, "device", (uint64_t)device);
+	kmsg_add_entryref(&msg, "virtual:directory", sentinel,
+		(int64_t)to_dir, name);
+	kmsg_add_noderef(&msg, "virtual:node", sentinel, (int64_t)child);
+	if (name && name[0])
+		kmsg_add_string(&msg, "name", name);
+	queue_notification_checked(&msg, port, token, cred, idmap,
+		NM_CHK_DIR_READ_ALONE, parent, old_parent);
+}
+
 static noinline void nm_queue_move_out(dev_t device, int32_t from_dir,
 	const char *from_name, int32_t to_dir, const char *to_name,
 	int32_t child, port_id port, uint32_t token,
@@ -1805,6 +1958,11 @@ static noinline void nm_queue_move_out(dev_t device, int32_t from_dir,
 	char buf[KMSG_BUFFER_SIZE];
 	struct kmsg_builder msg;
 	int64_t sentinel = (int64_t)nexus_volume_sentinel_dev();
+
+	if (child < 0 || from_dir < 0) {
+		nm_record_lost(port, token);
+		return;
+	}
 
 	kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
 	kmsg_add_int32(&msg, "opcode", B_ENTRY_MOVED);
@@ -2720,9 +2878,12 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 				child_vref_id = nm_mark_get_or_mint_child_vref(mark,
 					ev_dentry, ev_mnt, inode, name);
-				if (child_vref_id < 0)
-					nm_dbg("handle_event CREATE: child vref "
-						"unavailable, virtual:node omitted\n");
+				/* A client drops a message without its ids. */
+				if (child_vref_id < 0
+					|| (dir && dir_vref_id < 0)) {
+					nm_record_lost(port, token);
+					continue;
+				}
 
 				kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
 				kmsg_add_int32(&msg, "opcode", B_ENTRY_CREATED);
@@ -2767,6 +2928,15 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					del_child_taken = true;
 				}
 				child_vref_id = del_child_vref_id;
+				if (child_vref_id < 0
+					|| (dir && dir_vref_id < 0)) {
+					nm_record_lost(port, token);
+					if (snap[i].is_tagalong)
+						nm_mark_unlink_reported(
+							snap[i].tagalong_dev,
+							snap[i].tagalong_ino);
+					continue;
+				}
 
 				kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
 				kmsg_add_int32(&msg, "opcode", B_ENTRY_REMOVED);
@@ -2874,8 +3044,6 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 			if ((mask & FS_MOVED_TO) && mark_is_dir && !rename_served
 				&& (lflags & (B_WATCH_NAME | B_WATCH_DIRECTORY | B_WATCH_CHILDREN))) {
-				char buf[KMSG_BUFFER_SIZE];
-				struct kmsg_builder msg;
 				int32_t to_dir_vref_id  = -1;
 				int32_t from_dir_vref_id = move_from_dir_vref_id;
 				int32_t child_vref_id;
@@ -2899,48 +3067,15 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					moved_served_n++;
 				}
 
-				kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
-				kmsg_add_int32(&msg, "opcode", B_ENTRY_MOVED);
-				kmsg_add_uint64(&msg, "device", (uint64_t)device);
-
-				kmsg_add_int64(&msg, "node device", (int64_t)device);
-				if (from_dir_vref_id >= 0)
-					kmsg_add_entryref(&msg, "virtual:from directory",
-						sentinel, (int64_t)from_dir_vref_id,
-						old_name[0] ? old_name : "");
-				if (to_dir_vref_id >= 0)
-					kmsg_add_entryref(&msg, "virtual:to directory",
-						sentinel, (int64_t)to_dir_vref_id, name);
-				if (child_vref_id >= 0)
-					kmsg_add_noderef(&msg, "virtual:node",
-						sentinel, (int64_t)child_vref_id);
-				if (name && name[0])
-					kmsg_add_string(&msg, "name", name);
-				if (old_name[0])
-					kmsg_add_string(&msg, "from name", old_name);
-				/* Others get a plain creation. */
-				queue_notification_checked(&msg, port, token,
-					snap[i].cred, snap[i].idmap,
-					NM_CHK_DIR_READ_PAIR, parent_dentry,
-					move_old_parent);
-
-				kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
-				kmsg_add_int32(&msg, "opcode", B_ENTRY_CREATED);
-				kmsg_add_uint64(&msg, "device", (uint64_t)device);
-
-				if (to_dir_vref_id >= 0)
-					kmsg_add_entryref(&msg, "virtual:directory",
-						sentinel, (int64_t)to_dir_vref_id, name);
-
-				if (child_vref_id >= 0)
-					kmsg_add_noderef(&msg, "virtual:node",
-						sentinel, (int64_t)child_vref_id);
-				if (name && name[0])
-					kmsg_add_string(&msg, "name", name);
-				queue_notification_checked(&msg, port, token,
-					snap[i].cred, snap[i].idmap,
-					NM_CHK_DIR_READ_ALONE, parent_dentry,
-					move_old_parent);
+				if (child_vref_id < 0 || to_dir_vref_id < 0)
+					nm_record_lost(port, token);
+				else
+					nm_queue_moved_to(device,
+						from_dir_vref_id, old_name,
+						to_dir_vref_id, name,
+						child_vref_id, port, token,
+						snap[i].cred, snap[i].idmap,
+						parent_dentry, move_old_parent);
 			}
 
 			/* Legacy drivers emit B_STAT_CHANGED on write only
@@ -3545,9 +3680,7 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 	/* Opt in to the FSNOTIFY_EVENT_XATTR payload (inert without it). */
 	mark->fs_mark.flags |= FSNOTIFY_MARK_FLAG_WANT_XATTR;
 	INIT_LIST_HEAD(&mark->listeners);
-	INIT_LIST_HEAD(&mark->children_vrefs);
 	spin_lock_init(&mark->lock);
-	spin_lock_init(&mark->children_vrefs_lock);
 
 	mark->device = inode->i_sb->s_dev;
 	mark->inode = inode->i_ino;
@@ -4719,12 +4852,20 @@ static void node_monitor_team_exit(pid_t team)
 
 static int __init nexus_node_monitor_init(void)
 {
-	int ret;
+	int ret, i;
 
 	nm_info("initializing nexus node monitor (fs_caps checksum=0x%08x)\n",
 		FS_CAPS_CHECKSUM);
 
-	nm_dispatch_wq = alloc_workqueue("nexus_nm", WQ_UNBOUND, 1);
+	for (i = 0; i < NM_SHARDS; i++) {
+		INIT_LIST_HEAD(&nm_shards[i].queue);
+		INIT_LIST_HEAD(&nm_shards[i].lost);
+		spin_lock_init(&nm_shards[i].lock);
+		hash_init(nm_shards[i].receivers);
+		INIT_WORK(&nm_shards[i].work, nm_dispatch_work);
+	}
+
+	nm_dispatch_wq = alloc_workqueue("nexus_nm", WQ_UNBOUND, NM_SHARDS);
 	if (!nm_dispatch_wq) {
 		nm_err("failed to allocate dispatch workqueue\n");
 		return -ENOMEM;
@@ -4790,7 +4931,7 @@ static void __exit nexus_node_monitor_exit(void)
 	LIST_HEAD(ndrain);
 	LIST_HEAD(ldrain);
 	unsigned long flags;
-	int bucket;
+	int bucket, i;
 	LIST_HEAD(qdrain);
 
 	nm_info("unloading\n");
@@ -4830,20 +4971,27 @@ static void __exit nexus_node_monitor_exit(void)
 		flush_workqueue(wq);
 	/* Unwatching waits out a room wake in progress, which may still queue
 	 * the work, so the last flush comes after. */
-	hash_for_each_safe(nm_receivers, bucket, rtmp, r, hash)
-		nm_receiver_free(r);
+	for (i = 0; i < NM_SHARDS; i++) {
+		hash_for_each_safe(nm_shards[i].receivers, bucket, rtmp, r,
+			hash)
+			nm_receiver_free(r);
+	}
 	if (wq) {
 		flush_workqueue(wq);
 		destroy_workqueue(wq);
 	}
 
-	spin_lock_irqsave(&nm_dispatch_lock, flags);
-	list_splice_init(&nm_dispatch_queue, &ndrain);
-	list_splice_init(&nm_lost_queue, &ldrain);
+	for (i = 0; i < NM_SHARDS; i++) {
+		spin_lock_irqsave(&nm_shards[i].lock, flags);
+		list_splice_init(&nm_shards[i].queue, &ndrain);
+		list_splice_init(&nm_shards[i].lost, &ldrain);
+		spin_unlock_irqrestore(&nm_shards[i].lock, flags);
+	}
 	/* dput/iput may sleep: detach under the lock, drop after it. */
+	spin_lock_irqsave(&nm_query_lock, flags);
 	list_splice_init(&nm_query_queue, &qdrain);
 	nm_query_depth = 0;
-	spin_unlock_irqrestore(&nm_dispatch_lock, flags);
+	spin_unlock_irqrestore(&nm_query_lock, flags);
 	list_for_each_entry_safe(notif, tnotif, &ndrain, list) {
 		list_del(&notif->list);
 		nm_notif_done(notif);
