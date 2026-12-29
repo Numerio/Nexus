@@ -1000,6 +1000,13 @@ struct query_ctx {
 	int		(*walk_hit)(struct query_ctx *ctx, struct dentry *parent,
 				    struct dentry *child);
 	int		walk_budget;
+
+	/* Nested-subvolume pass: the walk lists directories only and
+	 * collects the roots of other subvolumes instead of descending. */
+	bool		walk_subvols;
+	struct dentry	**nested;
+	unsigned int	nested_n;
+	unsigned int	nested_cap;
 };
 
 #define Q_ATTR_FAST_LEN 128
@@ -1317,6 +1324,7 @@ struct q_walk_iter {
 	int			count;
 	int			next;
 	int			err;
+	bool			dirs_only;
 };
 
 struct q_walk_frame {
@@ -1333,11 +1341,12 @@ static bool q_collect_actor(struct dir_context *dctx, const char *name,
 
 	(void)offset;
 	(void)ino;
-	(void)d_type;
 
 	if (namlen <= 0 || namlen > NAME_MAX)
 		return true;
 	if (name[0] == '.' && (namlen == 1 || (namlen == 2 && name[1] == '.')))
+		return true;
+	if (it->dirs_only && d_type != DT_DIR && d_type != DT_UNKNOWN)
 		return true;
 	if (it->count == Q_WALK_BATCH)
 		return false;
@@ -1350,6 +1359,8 @@ static bool q_collect_actor(struct dir_context *dctx, const char *name,
 	it->count++;
 	return true;
 }
+
+#define Q_BTRFS_ROOT_INO	256
 
 static void q_walk_batch_free(struct q_walk_iter *it)
 {
@@ -1380,6 +1391,23 @@ static int q_walk_open_dir(struct query_ctx *ctx, struct dentry *dir,
 
 /* Process the top frame's batch until it is consumed or a subdirectory is
  * pushed; the batch resumes once that subtree is done. */
+static int q_nested_add(struct query_ctx *ctx, struct dentry *dir)
+{
+	if (ctx->nested_n == ctx->nested_cap) {
+		unsigned int cap = ctx->nested_cap ? ctx->nested_cap * 2 : 8;
+		struct dentry **n;
+
+		n = krealloc_array(ctx->nested, cap, sizeof(*n),
+				   GFP_KERNEL_ACCOUNT);
+		if (!n)
+			return -ENOMEM;
+		ctx->nested = n;
+		ctx->nested_cap = cap;
+	}
+	ctx->nested[ctx->nested_n++] = dget(dir);
+	return 0;
+}
+
 static int q_walk_process_batch(struct query_ctx *ctx,
 	struct q_walk_frame *stack, int *sp)
 {
@@ -1393,6 +1421,7 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 		i = it->next++;
 		struct dentry *child;
 		struct inode *inode;
+		bool nested = false;
 
 		if (fatal_signal_pending(current))
 			return -EINTR;
@@ -1419,7 +1448,20 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 			return -E2BIG;
 		}
 
-		if (q_eval_node(ctx, ctx->parsed.root, child, NULL)) {
+		if (ctx->walk_subvols) {
+			if (!S_ISDIR(inode->i_mode)) {
+				dput(child);
+				continue;
+			}
+			/* Every subvolume root is inode 256, so only those
+			 * need the subvolume lookup. */
+			nested = inode->i_ino == Q_BTRFS_ROOT_INO &&
+				 !nexus_same_volume(inode,
+					d_inode(ctx->root_path.dentry));
+		}
+
+		if ((!ctx->walk_subvols || nested)
+		    && q_eval_node(ctx, ctx->parsed.root, child, NULL)) {
 			if (ctx->walk_hit)
 				ret = ctx->walk_hit(ctx, cur->dir, child);
 			else
@@ -1431,6 +1473,14 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 				dput(child);
 				return ret;
 			}
+		}
+
+		if (nested) {
+			ret = q_nested_add(ctx, child);
+			dput(child);
+			if (ret)
+				return ret;
+			continue;
 		}
 
 		if (S_ISDIR(inode->i_mode) && *sp < QUERY_MAX_DEPTH
@@ -1450,6 +1500,7 @@ static int q_walk_process_batch(struct query_ctx *ctx,
 				memset(&nf->it, 0, sizeof(nf->it));
 				nf->it.base.actor = q_collect_actor;
 				nf->it.base.pos = 0;
+				nf->it.dirs_only = ctx->walk_subvols;
 				nf->f = f;
 				nf->dir = dget(child);
 				(*sp)++;
@@ -1487,6 +1538,7 @@ static int q_walk_tree(struct query_ctx *ctx, struct dentry *start)
 			ret = 0;
 		if (ret == 0 && stack[0].f != NULL) {
 			stack[0].it.base.actor = q_collect_actor;
+			stack[0].it.dirs_only = ctx->walk_subvols;
 			stack[0].dir = root;
 			sp = 1;
 		} else
@@ -1544,6 +1596,31 @@ static int q_walk_tree(struct query_ctx *ctx, struct dentry *start)
 		q_walk_batch_free(&stack[sp].it);
 	}
 	kfree(stack);
+	return ret;
+}
+
+/* A btrfs query root can hold nested subvolumes that the root subvolume's
+ * index does not cover. Find their roots from directories alone, then walk
+ * each subtree. */
+static int q_walk_nested(struct query_ctx *ctx)
+{
+	unsigned int i;
+	int ret;
+
+	if (!nexus_inode_is_btrfs(d_inode(ctx->root_path.dentry)))
+		return 0;
+
+	ctx->walk_subvols = true;
+	ret = q_walk_tree(ctx, ctx->root_path.dentry);
+	ctx->walk_subvols = false;
+	for (i = 0; i < ctx->nested_n; i++) {
+		if (!ret)
+			ret = q_walk_tree(ctx, ctx->nested[i]);
+		dput(ctx->nested[i]);
+	}
+	kfree(ctx->nested);
+	ctx->nested = NULL;
+	ctx->nested_n = ctx->nested_cap = 0;
 	return ret;
 }
 
@@ -2335,6 +2412,12 @@ static int q_index_emit_one(u64 parent_ino, u64 node_ino, void *ctx)
 	pinode = ilookup(sb, parent_ino);
 	if (!pinode)
 		return 1;
+	/* ilookup() matches by number alone: another subvolume's directory
+	 * proves nothing here. */
+	if (!nexus_same_volume(pinode, d_inode(qctx->root_path.dentry))) {
+		iput(pinode);
+		return 1;
+	}
 	if (!S_ISDIR(pinode->i_mode)) {
 		iput(pinode);
 		return 0;
@@ -2379,6 +2462,14 @@ static int q_index_emit_one(u64 parent_ino, u64 node_ino, void *ctx)
 
 	child = nexus_lookup_one_unlocked(ri.name, pdent);
 	if (IS_ERR(child)) {
+		dput(pdent);
+		return 0;
+	}
+
+	/* A nested subvolume root lists under a plain inode number. */
+	if (d_inode(child) && !nexus_same_volume(d_inode(child),
+			d_inode(qctx->root_path.dentry))) {
+		dput(child);
 		dput(pdent);
 		return 0;
 	}
@@ -2452,6 +2543,10 @@ static int q_index_enumerate_body(struct query_ctx *ctx,
 		if (ret != 0) {
 			/* Clear first, partial index results plus a walk would duplicate
 			 * records. */
+			q_clear_results(ctx);
+			return 0;
+		}
+		if (q_walk_nested(ctx)) {
 			q_clear_results(ctx);
 			return 0;
 		}

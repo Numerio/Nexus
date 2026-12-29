@@ -50,10 +50,12 @@
 
 #define INDEXES_ROOT      "/system/indexes"
 
-#define UUID_STR_LEN 37
+#define UUID_STR_LEN NEXUS_VOL_ID_LEN
 #define IDX_PATH_MAX 384
 
-/* Store layout: <root>/<uuid>/system/<name> is visible to everyone and
+/* <uuid> is the volume identity from nexus_uuid_for_inode(): the fs uuid,
+ * with ".<subvolume id>" appended on btrfs.
+ * Store layout: <root>/<uuid>/system/<name> is visible to everyone and
  * managed by admins, <root>/<uuid>/users/<uid>/<name> belongs to one user. */
 #define IDX_USER_MAX      64
 #define IDX_MIGRATE_BATCH 32
@@ -1919,7 +1921,8 @@ static bool idx_vol_recompute_conflicts(void)
 		bool c = false;
 
 		list_for_each_entry(b, &idx_vols, list)
-			if (a != b && !strcmp(a->uuid, b->uuid)) {
+			if (a != b && !strncmp(a->uuid, b->uuid,
+						  UUID_STRING_LEN)) {
 				c = true;
 				break;
 			}
@@ -2024,6 +2027,7 @@ static void idx_vol_set_pending(struct super_block *sb)
 }
 
 static void idx_rebuild_volume(struct inode *vol, const struct path *root);
+static void idx_vol_state_drop(struct super_block *sb);
 
 /* Queue the rebuild a volume is waiting for, from the volume's own path. */
 static void idx_vol_path_take(struct super_block *sb, const struct path *vp)
@@ -2070,6 +2074,7 @@ void nexus_index_sb_gone(struct super_block *sb)
 {
 	struct idx_vol *v;
 
+	idx_vol_state_drop(sb);
 	idx_vq_remove(sb);
 	spin_lock(&idx_vols_lock);
 	v = idx_vol_lookup(sb);
@@ -2431,7 +2436,22 @@ static int idx_q_apply(struct inode *root, struct idx_qitem *it,
 	u64 parent = it->parent;
 	int ret = 0, e;
 
+	if (it->op != NEXUS_IDX_EV_DELETE && it->inode &&
+	    !nexus_same_volume(it->inode, root)) {
+		LIST_HEAD(local);
+		bool have = false;
+
+		ret = idx_q_apply(it->inode, it, &local, &have);
+		idx_names_free(&local);
+		return ret;
+	}
+
 	if (it->op == NEXUS_IDX_EV_DELETE) {
+		/* The gone inode's subvolume is unknown: a rebuild decides. */
+		if (nexus_inode_is_btrfs(root)) {
+			nexus_index_mark_dirty(root);
+			return 0;
+		}
 		if (!*have_names) {
 			ret = idx_list_names(root, names);
 			if (ret)
@@ -2982,6 +3002,7 @@ struct idx_vol_state {
 	int			batch_gen;
 	int			inflight;
 	bool			failed;
+	bool			tainted;	/* btrfs: foreign change */
 };
 
 static LIST_HEAD(idx_vol_states);
@@ -3006,6 +3027,19 @@ static struct idx_vol_state *idx_vol_find(struct super_block *sb)
 		if (vs->sb == sb)
 			return vs;
 	return NULL;
+}
+
+static void idx_vol_state_drop(struct super_block *sb)
+{
+	struct idx_vol_state *vs;
+	unsigned long flags;
+
+	spin_lock_irqsave(&idx_vol_lock, flags);
+	vs = idx_vol_find(sb);
+	if (vs)
+		list_del(&vs->list);
+	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	kfree(vs);
 }
 
 /* One pending kick per volume; callable from atomic context. */
@@ -3076,8 +3110,11 @@ void nexus_index_mark_dirty(struct inode *inode)
 		return;
 	spin_lock_irqsave(&idx_vol_lock, flags);
 	vs = idx_vol_get(inode->i_sb);
-	if (vs)
+	if (vs) {
 		vs->dirty_gen++;
+		/* A rebuild covers the superblock root's subvolume only. */
+		vs->tainted = nexus_inode_is_btrfs(inode);
+	}
 	spin_unlock_irqrestore(&idx_vol_lock, flags);
 	/* No state: the volume cannot be tracked, but the kick still repairs it. */
 	idx_dirty_kick(inode);
@@ -3088,14 +3125,21 @@ bool nexus_index_is_dirty(struct inode *inode)
 	struct idx_vol_state *vs;
 	unsigned long flags;
 	bool dirty = false;
+	bool tainted = false;
 
 	if (!inode || !inode->i_sb)
 		return false;
 	spin_lock_irqsave(&idx_vol_lock, flags);
 	vs = idx_vol_find(inode->i_sb);
-	if (vs)
+	if (vs) {
 		dirty = vs->dirty_gen != vs->clean_gen;
+		tainted = vs->tainted;
+	}
 	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	/* Rebuilds skip the other subvolumes: their index stays suspect. */
+	if (!dirty && tainted && inode->i_sb->s_root &&
+	    !nexus_same_volume(inode, d_inode(inode->i_sb->s_root)))
+		dirty = true;
 	return dirty;
 }
 
@@ -3115,7 +3159,7 @@ static void idx_dirty_settle(struct inode *vol)
 	if (vs->batch_gen - vs->clean_gen > 0)
 		vs->clean_gen = vs->batch_gen;
 	dirty = vs->dirty_gen != vs->clean_gen;
-	if (!dirty) {
+	if (!dirty && !vs->tainted) {
 		list_del(&vs->list);
 		kfree(vs);
 	}

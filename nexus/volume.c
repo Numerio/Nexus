@@ -9,6 +9,8 @@
 #include <linux/string.h>
 #include <linux/uuid.h>
 #include <linux/magic.h>
+#include <linux/mnt_idmapping.h>
+#include <linux/stat.h>
 
 #include "nexus.h"
 #include "nexus_private.h"
@@ -63,22 +65,78 @@ int nexus_check_caps(struct inode *inode, uint32_t need_mask, bool need_write)
 	return 0;
 }
 
+/* A btrfs superblock holds every subvolume and each reuses inode numbers,
+ * so the subvolume id is part of a file's volume identity. */
+bool nexus_inode_is_btrfs(struct inode *inode)
+{
+	return inode && inode->i_sb &&
+	       inode->i_sb->s_magic == BTRFS_SUPER_MAGIC;
+}
+
+/* getattr takes only the dentry on btrfs, so no mount is needed. */
+static int nexus_inode_subvol(struct inode *inode, u64 *id)
+{
+	struct path path = { };
+	struct kstat stat;
+	int ret = -ENODATA;
+
+	if (!inode->i_op || !inode->i_op->getattr)
+		return -ENODATA;
+	path.dentry = d_find_any_alias(inode);
+	if (!path.dentry)
+		return -ENODATA;
+	memset(&stat, 0, sizeof(stat));
+	ret = inode->i_op->getattr(&nop_mnt_idmap, &path, &stat,
+				   STATX_SUBVOL, AT_STATX_SYNC_AS_STAT);
+	dput(path.dentry);
+	if (ret)
+		return ret;
+	if (!(stat.result_mask & STATX_SUBVOL))
+		return -ENODATA;
+	*id = stat.subvol;
+	return 0;
+}
+
+/* True when both inodes belong to one volume identity: the same
+ * superblock and, on btrfs, the same subvolume. */
+bool nexus_same_volume(struct inode *a, struct inode *b)
+{
+	u64 sa, sb;
+
+	if (a == b)
+		return true;
+	if (!a || !b || a->i_sb != b->i_sb)
+		return false;
+	if (!nexus_inode_is_btrfs(a))
+		return true;
+	if (nexus_inode_subvol(a, &sa) || nexus_inode_subvol(b, &sb))
+		return false;
+	return sa == sb;
+}
+
+/* Index store key: the filesystem uuid, plus ".<subvolume id>" on btrfs.
+ * out holds NEXUS_VOL_ID_LEN bytes. */
 int nexus_uuid_for_inode(struct inode *inode, char *out)
 {
 	if (!inode || !inode->i_sb || !out)
 		return -EINVAL;
 
-	// Bail if s_uuid is the zero uuid (tmpfs/proc/sys/etc.) */
+	/* tmpfs, proc, sys and the like carry the zero uuid */
 	if (uuid_is_null((uuid_t *)&inode->i_sb->s_uuid))
 		return -ENODATA;
 
-	/* btrfs subvolumes share a superblock and reuse inode numbers, so
-	 * index records cannot name a file: no index, queries walk. */
-	if (inode->i_sb->s_magic == BTRFS_SUPER_MAGIC)
-		return -ENODATA;
+	if (nexus_inode_is_btrfs(inode)) {
+		u64 subvol;
+		int ret = nexus_inode_subvol(inode, &subvol);
 
-	// %pUb formats a uuid_t as 36-char lowercase canonical form
-	snprintf(out, 37, "%pUb", &inode->i_sb->s_uuid);
+		if (ret)
+			return ret;
+		snprintf(out, NEXUS_VOL_ID_LEN, "%pUb.%llu",
+			 &inode->i_sb->s_uuid, subvol);
+		return 0;
+	}
+
+	snprintf(out, NEXUS_VOL_ID_LEN, "%pUb", &inode->i_sb->s_uuid);
 	return 0;
 }
 

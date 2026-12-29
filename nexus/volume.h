@@ -24,7 +24,12 @@ void nexus_volume_exit(void);
 
 uint32_t nexus_caps_for_inode(struct inode *inode);
 int nexus_check_caps(struct inode *inode, uint32_t need_mask, bool need_write);
+/* fs uuid (36), ".", u64 subvolume id (20), NUL */
+#define NEXUS_VOL_ID_LEN 64
+
 int nexus_uuid_for_inode(struct inode *inode, char *out);
+bool nexus_inode_is_btrfs(struct inode *inode);
+bool nexus_same_volume(struct inode *a, struct inode *b);
 uint64_t nexus_volume_sentinel_dev(void);
 long nexus_volume_ioctl_query_flags(unsigned long arg);
 

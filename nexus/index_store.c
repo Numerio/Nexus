@@ -26,6 +26,7 @@
 #include "index_journal_fmt.h"
 #include "nexus.h"
 #include "nexus_vfs_compat.h"
+#include "volume.h"
 #include "nexus_xattr.h"
 #include "volume.h"
 
@@ -42,7 +43,7 @@
 #define INDEXES_ROOT      "/system/indexes"
 #endif
 #ifndef UUID_STR_LEN
-#define UUID_STR_LEN 37
+#define UUID_STR_LEN 64
 #endif
 #ifndef IDX_PATH_MAX
 #define IDX_PATH_MAX 384
@@ -290,6 +291,11 @@ static bool idx_rebuild_emit(struct dir_context *ctx, const char *name,
 
 	inode = d_inode(child);
 	if (!inode) {
+		dput(child);
+		return true;
+	}
+	/* Another subvolume has its own index: the query walk covers it. */
+	if (!nexus_same_volume(inode, wi->rw->vol_root)) {
 		dput(child);
 		return true;
 	}
