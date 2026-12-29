@@ -32,15 +32,16 @@ static DEFINE_HASHTABLE(fd_hashmap, 14);
 static DEFINE_MUTEX(fd_map_lock);
 static DEFINE_IDA(vref_ida);
 
-#define NEXUS_VREF_SLOT_BITS	18
+#define NEXUS_VREF_SLOT_BITS	19
 #define NEXUS_VREF_MAX_SLOTS	(1 << NEXUS_VREF_SLOT_BITS)
-#define NEXUS_VREF_GEN_BITS	13
+#define NEXUS_VREF_GEN_BITS	12
 #define NEXUS_VREF_GEN_MASK	((1u << NEXUS_VREF_GEN_BITS) - 1)
 
 static uint32_t nexus_vref_slot_gen[NEXUS_VREF_MAX_SLOTS];
+static unsigned int vref_cursor;
 
 /* Slots one uid may hold, so no user can drain the pool. Root is not capped. */
-#define NEXUS_VREF_PER_UID	(1 << 16)
+#define NEXUS_VREF_PER_UID	(1 << 18)
 
 struct vref_uid_acct {
 	struct hlist_node	node;
@@ -132,11 +133,16 @@ static kuid_t vref_team_uid(pid_t team)
 
 static int nexus_vref_id_alloc(void)
 {
-	int slot, id;
+	int slot, id, start;
 
-	slot = ida_alloc_max(&vref_ida, NEXUS_VREF_MAX_SLOTS - 1, GFP_KERNEL);
+	start = READ_ONCE(vref_cursor);
+	slot = ida_alloc_range(&vref_ida, start, NEXUS_VREF_MAX_SLOTS - 1,
+		GFP_KERNEL);
+	if (slot == -ENOSPC && start > 0)
+		slot = ida_alloc_range(&vref_ida, 0, start - 1, GFP_KERNEL);
 	if (slot < 0)
 		return slot;
+	WRITE_ONCE(vref_cursor, (slot + 1) & (NEXUS_VREF_MAX_SLOTS - 1));
 
 	if (slot == 0 && nexus_vref_slot_gen[0] == 0)
 		nexus_vref_slot_gen[0] = 1;
@@ -152,6 +158,8 @@ static void nexus_vref_id_free(int id)
 
 	nexus_vref_slot_gen[slot] = (nexus_vref_slot_gen[slot] + 1)
 		& NEXUS_VREF_GEN_MASK;
+	if (nexus_vref_slot_gen[slot] == 0)
+		nexus_vref_slot_gen[slot] = 1;
 	ida_free(&vref_ida, slot);
 }
 
