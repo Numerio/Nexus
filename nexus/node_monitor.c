@@ -341,11 +341,50 @@ static struct dentry *nm_parent_dentry_for_check(struct inode *dir,
 
 struct nm_child_vref {
 	struct list_head list;
+	struct hlist_node hash;
+	const void      *mark;
 	/* Keyed by name, not (dev,ino): overlayfs copy-up changes the backing
 	 * i_ino (squashfs-lower → tmpfs-upper) but not the name. */
 	char             name[NAME_MAX + 1];
 	int32_t          vref_id;
 };
+
+/* Child vrefs of every mark by (mark, name). Nests inside
+ * children_vrefs_lock. */
+#define NM_CHILD_HASH_BITS 12
+static DEFINE_HASHTABLE(nm_child_names, NM_CHILD_HASH_BITS);
+static DEFINE_SPINLOCK(nm_child_names_lock);
+
+static u32 nm_child_key(const void *mark, const char *name)
+{
+	return full_name_hash(mark, name, strlen(name));
+}
+
+/* Caller holds nm_child_names_lock. */
+static struct nm_child_vref *nm_child_find(const void *mark, const char *name)
+{
+	struct nm_child_vref *e;
+
+	hash_for_each_possible(nm_child_names, e, hash,
+			nm_child_key(mark, name)) {
+		if (e->mark == mark && strcmp(e->name, name) == 0)
+			return e;
+	}
+	return NULL;
+}
+
+/* Moves every child of @list off the name hash and onto @to. Caller holds
+ * the mark's children_vrefs_lock. */
+static void nm_child_unhash_all(struct list_head *list, struct list_head *to)
+{
+	struct nm_child_vref *e;
+
+	spin_lock(&nm_child_names_lock);
+	list_for_each_entry(e, list, list)
+		hash_del(&e->hash);
+	spin_unlock(&nm_child_names_lock);
+	list_splice_init(list, to);
+}
 
 struct nm_stat_snap {
 	bool             valid;
@@ -1290,7 +1329,7 @@ static void nexus_mark_drop_vrefs_eagerly(struct nexus_mark *mark)
 	int32_t vref_id;
 
 	spin_lock_irqsave(&mark->children_vrefs_lock, flags);
-	list_splice_init(&mark->children_vrefs, &to_release);
+	nm_child_unhash_all(&mark->children_vrefs, &to_release);
 	spin_unlock_irqrestore(&mark->children_vrefs_lock, flags);
 	list_for_each_entry_safe(cv, cv_tmp, &to_release, list) {
 		list_del(&cv->list);
@@ -1340,7 +1379,7 @@ static void nexus_mark_free(struct fsnotify_mark *fs_mark)
 	LIST_HEAD(to_release);
 
 	spin_lock_irqsave(&mark->children_vrefs_lock, cflags);
-	list_splice_init(&mark->children_vrefs, &to_release);
+	nm_child_unhash_all(&mark->children_vrefs, &to_release);
 	spin_unlock_irqrestore(&mark->children_vrefs_lock, cflags);
 
 	list_for_each_entry_safe(cv, cv_tmp, &to_release, list) {
@@ -1384,14 +1423,11 @@ static int32_t nm_mark_lookup_child_vref(struct nexus_mark *mark,
 	if (!name || !name[0])
 		return -1;
 
-	spin_lock_irqsave(&mark->children_vrefs_lock, flags);
-	list_for_each_entry(e, &mark->children_vrefs, list) {
-		if (strcmp(e->name, name) == 0) {
-			id = e->vref_id;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&mark->children_vrefs_lock, flags);
+	spin_lock_irqsave(&nm_child_names_lock, flags);
+	e = nm_child_find(mark, name);
+	if (e)
+		id = e->vref_id;
+	spin_unlock_irqrestore(&nm_child_names_lock, flags);
 	return id;
 }
 
@@ -1528,17 +1564,22 @@ static int32_t nm_mark_get_or_mint_child_vref(struct nexus_mark *mark,
 	}
 	strscpy(e->name, name, sizeof(e->name));
 	e->vref_id = id;
+	e->mark = mark;
 
 	spin_lock_irqsave(&mark->children_vrefs_lock, cflags);
-	list_for_each_entry(existing, &mark->children_vrefs, list) {
-		if (strcmp(existing->name, e->name) == 0) {
-			spin_unlock_irqrestore(&mark->children_vrefs_lock,
-				cflags);
-			nexus_vref_drop_kernel_ref(id);
-			kfree(e);
-			return existing->vref_id;
-		}
+	spin_lock(&nm_child_names_lock);
+	existing = nm_child_find(mark, e->name);
+	if (existing) {
+		int32_t existing_id = existing->vref_id;
+
+		spin_unlock(&nm_child_names_lock);
+		spin_unlock_irqrestore(&mark->children_vrefs_lock, cflags);
+		nexus_vref_drop_kernel_ref(id);
+		kfree(e);
+		return existing_id;
 	}
+	hash_add(nm_child_names, &e->hash, nm_child_key(mark, e->name));
+	spin_unlock(&nm_child_names_lock);
 	list_add(&e->list, &mark->children_vrefs);
 	spin_unlock_irqrestore(&mark->children_vrefs_lock, cflags);
 	return id;
@@ -1579,7 +1620,7 @@ static inline int32_t nm_dir_vref_for_event(struct nexus_mark *mark,
 static int32_t nm_mark_take_child_vref(struct nexus_mark *mark,
 	const char *name)
 {
-	struct nm_child_vref *e, *tmp;
+	struct nm_child_vref *e;
 	int32_t id = -1;
 	unsigned long flags;
 
@@ -1587,15 +1628,16 @@ static int32_t nm_mark_take_child_vref(struct nexus_mark *mark,
 		return -1;
 
 	spin_lock_irqsave(&mark->children_vrefs_lock, flags);
-	list_for_each_entry_safe(e, tmp, &mark->children_vrefs, list) {
-		if (strcmp(e->name, name) == 0) {
-			id = e->vref_id;
-			list_del(&e->list);
-			kfree(e);
-			break;
-		}
+	spin_lock(&nm_child_names_lock);
+	e = nm_child_find(mark, name);
+	if (e) {
+		hash_del(&e->hash);
+		list_del(&e->list);
+		id = e->vref_id;
 	}
+	spin_unlock(&nm_child_names_lock);
 	spin_unlock_irqrestore(&mark->children_vrefs_lock, flags);
+	kfree(e);
 
 	return id;
 }
