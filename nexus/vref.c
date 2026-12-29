@@ -819,19 +819,75 @@ nexus_vref_acquire_kernel_ref(int32_t id)
 }
 
 
-/* Unmount: vrefs on the volume keep their ids but stop pinning it. Allowed
- * to whoever may unmount. */
+/* Unmount: vrefs on the volume keep their ids but stop pinning it. The
+ * caller holds no extra mount ref (may_umount expects the umount's own).
+ * force skips the busy test. */
+long
+nexus_vref_revoke_mnt(struct vfsmount *mnt,
+	unsigned int (*pins)(struct vfsmount *),
+	void (*release)(struct vfsmount *), bool force)
+{
+	struct nexus_vref *entry;
+	struct path *held;
+	unsigned int n = 0, i = 0, marks;
+	bool busy = false;
+	int bkt;
+
+	marks = pins(mnt);
+	mutex_lock(&fd_map_lock);
+	hash_for_each(fd_hashmap, bkt, entry, node)
+		if (entry->path.mnt == mnt)
+			n++;
+	held = n ? kmalloc_array(n, sizeof(*held), GFP_KERNEL) : NULL;
+	if (n && !held) {
+		mutex_unlock(&fd_map_lock);
+		return -ENOMEM;
+	}
+	hash_for_each(fd_hashmap, bkt, entry, node) {
+		if (entry->path.mnt != mnt || i == n)
+			continue;
+		held[i++] = entry->path;
+		if (!force)
+			mntput(entry->path.mnt);
+	}
+	/* Only when nothing else holds it: a volume still in use keeps its
+	 * refs and watches working. */
+	n = i;
+	if (!force) {
+		for (i = 0; i < marks; i++)
+			mntput(mnt);
+		busy = !may_umount(mnt);
+		for (i = 0; i < n + marks; i++)
+			mntget(mnt);
+	}
+	if (!busy)
+		hash_for_each(fd_hashmap, bkt, entry, node)
+			if (entry->path.mnt == mnt)
+				entry->path = (struct path){};
+	mutex_unlock(&fd_map_lock);
+
+	if (!busy) {
+		for (i = 0; i < n; i++)
+			path_put(&held[i]);
+		release(mnt);
+	}
+	kfree(held);
+	if (busy)
+		return -EBUSY;
+	return n + marks;
+}
+EXPORT_SYMBOL(nexus_vref_revoke_mnt);
+
+
+/* Allowed to whoever may unmount. */
 long
 nexus_vref_revoke_mount(struct nexus_vref_revoke __user *uarg,
 	unsigned int (*pins)(struct vfsmount *),
 	void (*release)(struct vfsmount *))
 {
 	struct nexus_vref_revoke k;
-	struct nexus_vref *entry;
-	struct path target, *held;
-	unsigned int n = 0, i = 0, marks;
-	bool busy;
-	int bkt, ret;
+	struct path target;
+	long ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -844,48 +900,9 @@ nexus_vref_revoke_mount(struct nexus_vref_revoke __user *uarg,
 		path_put(&target);
 		return -EINVAL;
 	}
-
-	marks = pins(target.mnt);
-	mutex_lock(&fd_map_lock);
-	hash_for_each(fd_hashmap, bkt, entry, node)
-		if (entry->path.mnt == target.mnt)
-			n++;
-	held = n ? kmalloc_array(n, sizeof(*held), GFP_KERNEL) : NULL;
-	if (n && !held) {
-		mutex_unlock(&fd_map_lock);
-		path_put(&target);
-		return -ENOMEM;
-	}
-	hash_for_each(fd_hashmap, bkt, entry, node) {
-		if (entry->path.mnt != target.mnt || i == n)
-			continue;
-		held[i++] = entry->path;
-		mntput(entry->path.mnt);
-	}
-	/* Only when nothing else holds it: a volume still in use keeps its
-	 * refs and watches working. */
-	n = i;
-	for (i = 0; i < marks; i++)
-		mntput(target.mnt);
-	busy = !may_umount(target.mnt);
-	for (i = 0; i < n + marks; i++)
-		mntget(target.mnt);
-	if (!busy)
-		hash_for_each(fd_hashmap, bkt, entry, node)
-			if (entry->path.mnt == target.mnt)
-				entry->path = (struct path){};
-	mutex_unlock(&fd_map_lock);
-
-	if (!busy) {
-		for (i = 0; i < n; i++)
-			path_put(&held[i]);
-		release(target.mnt);
-	}
-	kfree(held);
+	ret = nexus_vref_revoke_mnt(target.mnt, pins, release, false);
 	path_put(&target);
-	if (busy)
-		return -EBUSY;
-	return n + marks;
+	return ret;
 }
 EXPORT_SYMBOL(nexus_vref_revoke_mount);
 

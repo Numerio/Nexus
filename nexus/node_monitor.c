@@ -22,6 +22,9 @@ extern struct hlist_head nexus_teams;
 #include <linux/workqueue.h>
 #include <linux/sched/mm.h>
 #include <linux/mnt_idmapping.h>
+#include <linux/bpf.h>
+#include <linux/btf.h>
+#include <linux/btf_ids.h>
 
 #include "kmsg.h"
 #include "node_monitor.h"
@@ -4987,6 +4990,50 @@ static void node_monitor_team_exit(pid_t team)
 	}
 }
 
+#if IS_ENABLED(CONFIG_BPF_LSM) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF_MODULES)
+/* Called from the sb_umount BPF LSM hook, before the umount busy check. */
+__bpf_kfunc_start_defs();
+
+__bpf_kfunc int nexus_release_mount(struct vfsmount *mnt, unsigned int flags)
+{
+	long ret;
+
+	if (flags & MNT_EXPIRE)
+		return 0;
+	ret = nexus_vref_revoke_mnt(mnt, nexus_nm_mount_pins,
+		nexus_nm_release_mount, flags & MNT_DETACH);
+	return ret == -EBUSY ? 0 : min_t(long, ret, 0);
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(nexus_nm_kfunc_ids)
+#ifdef KF_TRUSTED_ARGS
+BTF_ID_FLAGS(func, nexus_release_mount, KF_SLEEPABLE | KF_TRUSTED_ARGS)
+#else
+BTF_ID_FLAGS(func, nexus_release_mount, KF_SLEEPABLE)
+#endif
+BTF_KFUNCS_END(nexus_nm_kfunc_ids)
+
+static int nexus_nm_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
+{
+	const char *fn = prog->aux->attach_func_name;
+
+	if (!btf_id_set8_contains(&nexus_nm_kfunc_ids, kfunc_id))
+		return 0;
+	if (prog->expected_attach_type != BPF_LSM_MAC || fn == NULL ||
+	    strcmp(fn, "bpf_lsm_sb_umount") != 0)
+		return -EACCES;
+	return 0;
+}
+
+static const struct btf_kfunc_id_set nexus_nm_kfunc_set = {
+	.owner	= THIS_MODULE,
+	.set	= &nexus_nm_kfunc_ids,
+	.filter	= nexus_nm_kfunc_filter,
+};
+#endif
+
 static int __init nexus_node_monitor_init(void)
 {
 	int ret, i;
@@ -5001,6 +5048,13 @@ static int __init nexus_node_monitor_init(void)
 		hash_init(nm_shards[i].receivers);
 		INIT_WORK(&nm_shards[i].work, nm_dispatch_work);
 	}
+
+#if IS_ENABLED(CONFIG_BPF_LSM) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF_MODULES)
+	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_LSM,
+		&nexus_nm_kfunc_set);
+	if (ret)
+		nm_warn("umount kfunc registration failed: %d\n", ret);
+#endif
 
 	nm_dispatch_wq = alloc_workqueue("nexus_nm", WQ_UNBOUND, NM_SHARDS);
 	if (!nm_dispatch_wq) {

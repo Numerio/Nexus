@@ -2,11 +2,12 @@ Source: nexus-dkms
 Maintainer: Dario Casalinuovo <b.vitruvio@gmail.com>
 Section: kernel
 Priority: optional
-Build-Depends: debhelper (>= 13), dkms
+Build-Depends: debhelper (>= 13), dkms, clang
 
 Package: nexus-dkms
 Architecture: all
-Depends: ${misc:Depends}, dkms (>= 2.1.0.0)
+Depends: ${misc:Depends}, dkms (>= 2.1.0.0), pahole | dwarves
+Recommends: bpftool
 Description: DKMS version for the nexus IPC for V\OS
  Nexus provides an improved BeOS-style IPC primitives (ports, semaphores,
  areas, node monitoring) as a Linux kernel module. This package uses

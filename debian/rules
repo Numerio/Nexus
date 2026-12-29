@@ -30,6 +30,10 @@ include /usr/share/dpkg/pkg-info.mk
 %:
 	dh $@ --with dkms
 
+override_dh_auto_build:
+	clang -O2 -g -target bpf -c nexus/bpf/nexus_umount.bpf.c \
+		-o nexus/bpf/nexus_umount.bpf.o
+
 # Ship the module sources only: the tree may hold build outputs and notes.
 override_dh_install:
 	dh_install
@@ -38,3 +42,12 @@ override_dh_install:
 		../debian/nexus-dkms/usr/src/nexus-1/nexus/
 	install -m 755 nexus/check-sdev.sh \
 		debian/nexus-dkms/usr/src/nexus-1/nexus/
+	install -D -m 644 nexus/bpf/nexus_umount.bpf.o \
+		debian/nexus-dkms/usr/lib/nexus/nexus_umount.bpf.o
+
+override_dh_installsystemd:
+	dh_installsystemd --name=nexus-umount-bpf
+
+override_dh_clean:
+	dh_clean
+	rm -f nexus/bpf/nexus_umount.bpf.o

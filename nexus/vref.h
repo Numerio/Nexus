@@ -18,6 +18,9 @@ struct vfsmount;
 long     nexus_vref_revoke_mount(struct nexus_vref_revoke __user *uarg,
 		unsigned int (*pins)(struct vfsmount *),
 		void (*release)(struct vfsmount *));
+long     nexus_vref_revoke_mnt(struct vfsmount *mnt,
+		unsigned int (*pins)(struct vfsmount *),
+		void (*release)(struct vfsmount *), bool force);
 int32_t  nexus_vref_create_from_file(struct file *file);
 int      nexus_vref_grant_slot_for_id(int32_t id, pid_t target_team,
 		uint64_t *out_key);

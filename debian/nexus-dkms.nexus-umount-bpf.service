@@ -1,0 +1,15 @@
+[Unit]
+Description=Release nexus pins on unmount (BPF LSM)
+After=systemd-modules-load.service
+ConditionPathExists=/sys/kernel/btf/nexus_node_monitor
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/bin/rm -rf /sys/fs/bpf/nexus
+ExecStartPre=/usr/bin/mkdir -p /sys/fs/bpf/nexus
+ExecStart=/usr/sbin/bpftool prog load /usr/lib/nexus/nexus_umount.bpf.o /sys/fs/bpf/nexus/umount autoattach
+ExecStop=/usr/bin/rm -rf /sys/fs/bpf/nexus
+
+[Install]
+WantedBy=multi-user.target
