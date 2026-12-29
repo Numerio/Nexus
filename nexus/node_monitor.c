@@ -226,13 +226,14 @@ static bool nm_vref_cap_op(int32_t id, void *data)
 }
 
 /* The receiver gets its slots through the port, keyed, or not at all. */
-static void nm_send_with_caps(port_id port, int32_t code, const char *buffer,
+static status_t nm_send_with_caps(port_id port, int32_t code, const char *buffer,
 	size_t size)
 {
 	struct nm_caps c = { .count = 0 };
 
 	nm_walk_vref_ids_in_kmsg(buffer, size, nm_vref_cap_op, &c);
-	nexus_write_port_with_caps(port, code, buffer, size, c.caps, c.count);
+	return nexus_write_port_with_caps(port, code, buffer, size, c.caps,
+		c.count);
 }
 
 struct nexus_listener {
@@ -482,6 +483,7 @@ struct deferred_notification {
 	struct dentry     *check_node;
 	char buffer[KMSG_BUFFER_SIZE];
 	size_t size;
+	unsigned long backlogged_at;
 };
 
 static void nm_notif_release(struct deferred_notification *notif)
@@ -503,12 +505,26 @@ static LIST_HEAD(nm_dispatch_queue);
 static DEFINE_SPINLOCK(nm_dispatch_lock);
 static unsigned int nm_dispatch_depth;
 // Cap on outstanding notifications. Past this, new ones are dropped at queue
-// time. Tracker treats a missed event as "lost some, rescan if you care",
-// which beats a runaway queue and OOM.
-#define NM_DISPATCH_MAX_DEPTH 2048
+// time, which beats a runaway queue and OOM. Nothing tells a receiver that it
+// missed one (Tracker then lists files that are gone), so the cap is generous.
+#define NM_DISPATCH_MAX_DEPTH 16384
+/* A receiver whose port is full is busy, not gone: what it cannot take now
+ * waits here, in order, and is offered again. The writes never block, so one
+ * slow receiver holds up nobody else. */
+#define NM_BACKLOG_MAX_DEPTH	16384
+#define NM_BACKLOG_PORT_MAX	8192
+#define NM_BACKLOG_MAX_AGE	(30 * HZ)	/* a hung receiver holds refs no longer */
+#define NM_BACKLOG_RETRY_MS	10
 static struct workqueue_struct *nm_dispatch_wq;
 static void nm_dispatch_work(struct work_struct *w);
 static DECLARE_WORK(nm_dispatch_work_item, nm_dispatch_work);
+/* Only nm_dispatch_work (which never runs twice at once) and module exit,
+ * after it, touch the backlog: no lock. */
+static LIST_HEAD(nm_backlog);
+static unsigned int nm_backlog_depth;
+static void nm_backlog_retry(struct work_struct *w);
+static void send_queued_notifications(void);
+static DECLARE_DELAYED_WORK(nm_backlog_retry_item, nm_backlog_retry);
 
 /* Deferred live-query events share the dispatch work item. */
 struct nm_query_item {
@@ -667,13 +683,115 @@ static void nm_queue_query_event(u32 opcode, dev_t device,
 	send_queued_notifications();
 }
 
+/* Drops the vref refs the message holds and frees it. */
+static void nm_notif_done(struct deferred_notification *notif)
+{
+	nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
+		nm_vref_drop_op, NULL);
+	nm_notif_release(notif);
+}
+
+/* False when the port is full: the notification is still the caller's. */
+static bool nm_try_send(struct deferred_notification *notif)
+{
+	if (nm_send_with_caps(notif->port, B_NODE_MONITOR, notif->buffer,
+			notif->size) == -EAGAIN)	/* B_WOULD_BLOCK */
+		return false;
+#if NEXUS_NM_DEBUG
+	atomic_inc(&stat_messages);
+#endif
+	nm_notif_done(notif);
+	return true;
+}
+
+static unsigned int nm_backlog_count(port_id port, unsigned int enough)
+{
+	struct deferred_notification *notif;
+	unsigned int count = 0;
+
+	list_for_each_entry(notif, &nm_backlog, list) {
+		if (notif->port == port && ++count >= enough)
+			break;
+	}
+	return count;
+}
+
+static void nm_backlog_add(struct deferred_notification *notif)
+{
+	if (nm_backlog_depth >= NM_BACKLOG_MAX_DEPTH
+			|| nm_backlog_count(notif->port, NM_BACKLOG_PORT_MAX)
+				>= NM_BACKLOG_PORT_MAX) {
+		nm_warn("port %d does not keep up; dropping notification\n",
+			notif->port);
+		nm_notif_done(notif);
+		return;
+	}
+
+	/* The delivery check is done; waiting must not pin the dentries. */
+	if (notif->check_dir != NULL)
+		dput(notif->check_dir);
+	if (notif->check_node != NULL)
+		dput(notif->check_node);
+	notif->check_dir = NULL;
+	notif->check_node = NULL;
+	notif->check_kind = NM_CHK_NONE;
+
+	notif->backlogged_at = jiffies;
+	list_add_tail(&notif->list, &nm_backlog);
+	nm_backlog_depth++;
+}
+
+/* Offers the waiting messages again, oldest first. Once a port is full the
+ * rest of its messages stay put, so none overtakes another. */
+static void nm_backlog_flush(void)
+{
+	struct deferred_notification *notif, *next;
+	port_id full[16];
+	int full_count = 0;
+	int i;
+
+	list_for_each_entry_safe(notif, next, &nm_backlog, list) {
+		for (i = 0; i < full_count; i++) {
+			if (full[i] == notif->port)
+				break;
+		}
+		if (i == full_count) {
+			list_del(&notif->list);
+			if (nm_try_send(notif)) {
+				nm_backlog_depth--;
+				continue;
+			}
+			/* back where it was */
+			list_add_tail(&notif->list, &next->list);
+			if (full_count == ARRAY_SIZE(full))
+				break;
+			full[full_count++] = notif->port;
+		}
+		if (time_after(jiffies, notif->backlogged_at
+				+ NM_BACKLOG_MAX_AGE)) {
+			list_del(&notif->list);
+			nm_backlog_depth--;
+			nm_notif_done(notif);
+		}
+	}
+}
+
+static void nm_backlog_retry(struct work_struct *w)
+{
+	(void)w;
+	send_queued_notifications();
+}
+
 static void nm_dispatch_work(struct work_struct *w)
 {
 	struct deferred_notification *notif;
 	struct nm_query_item *qitem;
 	unsigned long flags;
+	unsigned int handled = 0;
 
 	(void)w;
+
+	nm_backlog_flush();
 
 	for (;;) {
 		spin_lock_irqsave(&nm_dispatch_lock, flags);
@@ -688,20 +806,21 @@ static void nm_dispatch_work(struct work_struct *w)
 			break;
 
 		if (!nm_dispatch_check(notif)) {
-			nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-				nm_vref_drop_op, NULL);
-			nm_notif_release(notif);
+			nm_notif_done(notif);
 			continue;
 		}
 
-		nm_send_with_caps(notif->port, B_NODE_MONITOR,
-			notif->buffer, notif->size);
-#if NEXUS_NM_DEBUG
-		atomic_inc(&stat_messages);
-#endif
-		nm_walk_vref_ids_in_kmsg(notif->buffer, notif->size,
-			nm_vref_drop_op, NULL);
-		nm_notif_release(notif);
+		/* The backlog drains during a long burst too. */
+		if (nm_backlog_depth > 0 && (++handled % 64) == 0)
+			nm_backlog_flush();
+
+		if (nm_backlog_count(notif->port, 1) > 0 || !nm_try_send(notif))
+			nm_backlog_add(notif);
+	}
+
+	if (nm_backlog_depth > 0) {
+		queue_delayed_work(nexus_wq, &nm_backlog_retry_item,
+			msecs_to_jiffies(NM_BACKLOG_RETRY_MS));
 	}
 
 	for (;;) {
@@ -4443,8 +4562,16 @@ static void __exit nexus_node_monitor_exit(void)
 	nm_dispatch_wq = NULL;
 	if (wq) {
 		flush_workqueue(wq);
+		cancel_delayed_work_sync(&nm_backlog_retry_item);
 		destroy_workqueue(wq);
+		/* a retry racing with the flush may have started the worker again */
+		cancel_delayed_work_sync(&nm_backlog_retry_item);
 	}
+	list_for_each_entry_safe(notif, tnotif, &nm_backlog, list) {
+		list_del(&notif->list);
+		nm_notif_done(notif);
+	}
+	nm_backlog_depth = 0;
 
 	spin_lock_irqsave(&nm_dispatch_lock, flags);
 	list_for_each_entry_safe(notif, tnotif, &nm_dispatch_queue, list) {
