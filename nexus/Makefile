@@ -11,8 +11,13 @@ MO ?= $(WORKING_DIR)/build/
 
 export EXTRA_CFLAGS := -std=gnu11
 
-default: $(PWD)/Makefile
+default: $(PWD)/Makefile check-sdev
 	$(MAKE) -C $(KERNEL_SRC) M=$(WORKING_DIR) MO=$(MO) src=$(PWD) modules
+
+check-sdev:
+	@sh $(PWD)/check-sdev.sh
+
+.PHONY: check-sdev
 
 install:
 	cp build/nexus.ko $(DESTDIR)/

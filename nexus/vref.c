@@ -787,25 +787,22 @@ nexus_vref_drop_kernel_ref(int32_t id)
 }
 
 
-/* Pinned inode of a vref: 0 when unknown, 1 with dev and ino filled. */
-int
-nexus_vref_pinned_inode(int32_t id, dev_t *dev, ino_t *ino)
+/* Identity of the inode a vref pins, NULL when unknown. Never to be
+ * dereferenced: the vref may be dropped right after. */
+const struct inode *
+nexus_vref_pinned_iptr(int32_t id)
 {
 	struct nexus_vref *entry;
-	int ret = 0;
+	const struct inode *ip = NULL;
 
 	mutex_lock(&fd_map_lock);
 	entry = find_entry_locked(id);
-	if (entry != NULL && entry->path.dentry
-			&& d_inode(entry->path.dentry)) {
-		*dev = d_inode(entry->path.dentry)->i_sb->s_dev;
-		*ino = d_inode(entry->path.dentry)->i_ino;
-		ret = 1;
-	}
+	if (entry != NULL && entry->path.dentry)
+		ip = d_inode(entry->path.dentry);
 	mutex_unlock(&fd_map_lock);
-	return ret;
+	return ip;
 }
-EXPORT_SYMBOL(nexus_vref_pinned_inode);
+EXPORT_SYMBOL(nexus_vref_pinned_iptr);
 
 
 bool

@@ -12,6 +12,7 @@ struct inode;
 struct dentry;
 struct path;
 struct super_block;
+struct nexus_sb;
 
 int  nexus_index_init(void);
 void nexus_index_exit(void);
@@ -88,7 +89,7 @@ void  nexus_index_lock_mark_replayed(void *lk);
 void  nexus_index_rebuild_begin(struct inode *vol);
 void  nexus_index_rebuild_end(struct inode *vol, bool ok);
 
-/* The superblock and its volume watch are gone. */
-void nexus_index_sb_gone(struct super_block *sb);
+/* The superblock is going away: drops its queued changes (unlinked). */
+void nexus_index_sb_gone(struct nexus_sb *nsb);
 
 #endif /* _NEXUS_INDEX_H */

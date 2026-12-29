@@ -1614,22 +1614,17 @@ static int q_walk_tree(struct query_ctx *ctx, struct dentry *start)
 }
 
 /* A btrfs query root can hold nested subvolumes that the root subvolume's
- * index does not cover. Their roots are cached per (superblock, subvolume)
- * as paths from the superblock root: no dentry is pinned across an unmount.
- * A directory change that may move a root bumps q_nested_gen and the next
- * query rebuilds the entry. */
+ * index does not cover. Their roots are cached on the volume as paths from
+ * the superblock root: no dentry is pinned across an unmount. A directory
+ * change that may move a root bumps q_nested_gen and the next query
+ * rebuilds the entry. */
 struct q_nested_cache {
-	struct list_head	list;
-	struct super_block	*sb;
-	u64			subvol;
 	unsigned int		gen;
 	unsigned int		n;
 	char			**paths;
 	refcount_t		ref;
 };
 
-static LIST_HEAD(q_nested_list);
-static DEFINE_SPINLOCK(q_nested_lock);
 static atomic_t q_nested_gen = ATOMIC_INIT(0);
 
 void nexus_query_nested_bump(void)
@@ -1637,7 +1632,7 @@ void nexus_query_nested_bump(void)
 	atomic_inc(&q_nested_gen);
 }
 
-static void q_nested_put(struct q_nested_cache *c)
+void nexus_query_nested_put(struct q_nested_cache *c)
 {
 	unsigned int i;
 
@@ -1649,45 +1644,30 @@ static void q_nested_put(struct q_nested_cache *c)
 	kfree(c);
 }
 
-void nexus_query_nested_sb_gone(struct super_block *sb)
-{
-	struct q_nested_cache *c, *tmp;
-	LIST_HEAD(dead);
-
-	spin_lock(&q_nested_lock);
-	list_for_each_entry_safe(c, tmp, &q_nested_list, list)
-		if (c->sb == sb)
-			list_move(&c->list, &dead);
-	spin_unlock(&q_nested_lock);
-	list_for_each_entry_safe(c, tmp, &dead, list) {
-		list_del(&c->list);
-		q_nested_put(c);
-	}
-}
-
-static struct q_nested_cache *q_nested_find(struct super_block *sb, u64 subvol,
+static struct q_nested_cache *q_nested_find(struct nexus_vol *vol,
 					    unsigned int gen)
 {
 	struct q_nested_cache *c;
+	unsigned long flags;
 
-	spin_lock(&q_nested_lock);
-	list_for_each_entry(c, &q_nested_list, list) {
-		if (c->sb == sb && c->subvol == subvol && c->gen == gen) {
-			refcount_inc(&c->ref);
-			spin_unlock(&q_nested_lock);
-			return c;
-		}
-	}
-	spin_unlock(&q_nested_lock);
-	return NULL;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	c = vol->nested;
+	if (c && c->gen == gen)
+		refcount_inc(&c->ref);
+	else
+		c = NULL;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	return c;
 }
 
 /* Walks the whole subvolume with directory-search rights of its own: the
  * cache serves every opener and each use checks the opener's rights. */
 static struct q_nested_cache *q_nested_build(struct query_ctx *ctx,
+					     struct nexus_vol *vol,
 					     unsigned int gen)
 {
-	struct q_nested_cache *c, *old, *tmp;
+	struct q_nested_cache *c, *old;
+	unsigned long flags;
 	const struct cred *saved, *prev;
 	struct cred *priv;
 	struct dentry *start;
@@ -1742,19 +1722,14 @@ static struct q_nested_cache *q_nested_build(struct query_ctx *ctx,
 		c->n++;
 	}
 
-	c->sb = ctx->root_path.dentry->d_sb;
-	c->subvol = subvol;
 	c->gen = gen;
 	refcount_set(&c->ref, 2);
-	spin_lock(&q_nested_lock);
-	list_for_each_entry_safe(old, tmp, &q_nested_list, list) {
-		if (old->sb == c->sb && old->subvol == subvol) {
-			list_del(&old->list);
-			q_nested_put(old);
-		}
-	}
-	list_add(&c->list, &q_nested_list);
-	spin_unlock(&q_nested_lock);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	old = vol->nested;
+	vol->nested = c;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	if (old)
+		nexus_query_nested_put(old);
 	ret = 0;
 	goto out;
 fail:
@@ -1819,6 +1794,7 @@ static int q_walk_nested(struct query_ctx *ctx)
 {
 	struct dentry *root = ctx->root_path.dentry;
 	struct q_nested_cache *c;
+	struct nexus_vol *vol;
 	unsigned int i, gen;
 	int ret = 0;
 
@@ -1826,11 +1802,14 @@ static int q_walk_nested(struct query_ctx *ctx)
 		return 0;
 	if (!ctx->subvol_ok)
 		return 0;
+	vol = nexus_vol_get(d_inode(root));
+	if (!vol)
+		return 0;
 
 	gen = atomic_read(&q_nested_gen);
-	c = q_nested_find(root->d_sb, ctx->subvol, gen);
+	c = q_nested_find(vol, gen);
 	if (!c) {
-		c = q_nested_build(ctx, gen);
+		c = q_nested_build(ctx, vol, gen);
 		if (IS_ERR(c))
 			return PTR_ERR(c);
 	}
@@ -1880,7 +1859,7 @@ static int q_walk_nested(struct query_ctx *ctx)
 		dput(parent);
 		dput(child);
 	}
-	q_nested_put(c);
+	nexus_query_nested_put(c);
 	return ret;
 }
 
@@ -2049,13 +2028,18 @@ struct q_live {
 	struct mem_cgroup	*memcg;	/* opener's, charged for members */
 };
 
-static struct q_member *q_member_find(struct q_live *ql, u64 ino)
+/* Inode numbers repeat across btrfs subvolumes: with @ip, a member whose
+ * dentry holds another inode is not it. */
+static struct q_member *q_member_find(struct q_live *ql, u64 ino,
+				      const struct inode *ip)
 {
 	struct q_member *m;
 
 	hlist_for_each_entry(m, &ql->members[hash_64(ino,
 			Q_MEMBER_HASH_BITS)], node)
-		if (m->ino == ino)
+		if (m->ino == ino &&
+		    (!ip || !m->dentry || !d_inode(m->dentry) ||
+		     d_inode(m->dentry) == ip))
 			return m;
 	return NULL;
 }
@@ -2194,7 +2178,7 @@ static void q_remove_gone(struct nexus_query_event *ev)
 		if (dead || !ql->seeded || !ctx->is_live
 		    || ctx->device != ev->device)
 			continue;
-		m = q_member_find(ql, ino);
+		m = q_member_find(ql, ino, ev->inode);
 		if (!m)
 			continue;
 		/* Only the member's own link going away concerns it. */
@@ -2272,7 +2256,8 @@ static int q_subwalk_hit(struct query_ctx *ctx, struct dentry *parent,
 	struct q_live *ql = ctx->live;
 	struct inode *inode = d_inode(child);
 
-	if (!inode || q_member_find(ql, inode->i_ino) || !q_member_room(ql))
+	if (!inode || q_member_find(ql, inode->i_ino, inode) ||
+	    !q_member_room(ql))
 		return 0;
 	q_live_add(ql, child, parent, (const char *)child->d_name.name);
 	return 0;
@@ -2358,7 +2343,8 @@ void nexus_query_process_event(struct nexus_query_event *ev)
 			continue;
 
 		ino = ev->inode ? ev->inode->i_ino : d_inode(dentry)->i_ino;
-		m = q_member_find(ql, ino);
+		m = q_member_find(ql, ino,
+				  ev->inode ? ev->inode : d_inode(dentry));
 
 		/* Predicate reads and the visibility check run as the opener. */
 		old_cred = override_creds(ctx->cred);

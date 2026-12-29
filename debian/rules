@@ -36,3 +36,5 @@ override_dh_install:
 	install -d debian/nexus-dkms/usr/src/nexus-1/nexus
 	cd nexus && install -m 644 Makefile *.c *.h LICENSE \
 		../debian/nexus-dkms/usr/src/nexus-1/nexus/
+	install -m 755 nexus/check-sdev.sh \
+		debian/nexus-dkms/usr/src/nexus-1/nexus/

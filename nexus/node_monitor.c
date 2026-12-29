@@ -251,8 +251,8 @@ struct nexus_listener {
 
 	/* Tag-along listener on parent dir for child move events. */
 	bool             is_tagalong;
-	dev_t            tagalong_dev;
-	ino_t            tagalong_ino;
+	/* Identity only, never dereferenced: the child's inode. */
+	const struct inode *tagalong_iptr;
 
 	/* Suppress degraded FS_MOVE_SELF when parent tagalong handles it. */
 	bool             tagalong_armed;
@@ -343,8 +343,6 @@ static struct dentry *nm_parent_dentry_for_check(struct inode *dir,
  * per (device, directory inode, name), held while any such mark lives. */
 struct nm_child_dir {
 	struct hlist_node hash;
-	dev_t            device;
-	ino_t            ino;
 	/* Identity only, never dereferenced: subvolume roots share (dev, ino).
 	 * The mark's connector pins the inode while nmarks > 0. */
 	const struct inode *iptr;
@@ -375,13 +373,12 @@ static u32 nm_child_key(const void *dir, const char *name)
 }
 
 /* Caller holds nm_child_names_lock. */
-static struct nm_child_dir *nm_cdir_find(dev_t device, ino_t ino,
-	const struct inode *iptr)
+static struct nm_child_dir *nm_cdir_find(const struct inode *iptr)
 {
 	struct nm_child_dir *d;
 
-	hash_for_each_possible(nm_child_dirs, d, hash, (u32)(ino ^ device)) {
-		if (d->device == device && d->ino == ino && d->iptr == iptr)
+	hash_for_each_possible(nm_child_dirs, d, hash, hash_ptr(iptr, 32)) {
+		if (d->iptr == iptr)
 			return d;
 	}
 	return NULL;
@@ -413,8 +410,12 @@ struct nm_stat_snap {
 
 struct nexus_mark {
 	struct fsnotify_mark fs_mark;
-	dev_t device;
+	dev_t device;		/* raw s_dev */
+	/* The volume dev userland sees (st_dev), fixed at creation; differs
+	 * from s_dev per btrfs subvolume. */
+	dev_t vol_dev;
 	ino_t inode;
+	const struct super_block *sb;	/* identity only */
 	/* Identity only, never dereferenced; the fsnotify connector pins the
 	 * inode. (device, inode) alone repeats across btrfs subvolumes. */
 	const struct inode *iptr;
@@ -476,8 +477,7 @@ struct pending_move {
 	dev_t old_device;
 	/* Child identity captured at MOVED_FROM so tag-along listeners on
 	 * the source mark can be filtered on timed-out moves. */
-	dev_t child_device;
-	ino_t child_ino;
+	const struct inode *child_iptr;
 	unsigned long expires;
 	char old_name[NAME_MAX + 1];
 };
@@ -524,9 +524,11 @@ static inline struct nexus_mark *get_nexus_mark(struct fsnotify_mark *fs_mark)
 	return container_of(fs_mark, struct nexus_mark, fs_mark);
 }
 
-static inline uint32_t hash_dev_ino(dev_t dev, ino_t ino)
+/* Marks are keyed by inode pointer: (dev, ino) repeats across btrfs
+ * subvolumes. */
+static inline uint32_t hash_iptr(const struct inode *inode)
 {
-	return hash_32((uint32_t)dev ^ (uint32_t)(ino >> 32) ^ (uint32_t)ino, MARK_HASH_BITS);
+	return hash_ptr(inode, MARK_HASH_BITS);
 }
 
 struct nm_port_budget;
@@ -791,6 +793,13 @@ static bool nm_dispatch_check(struct deferred_notification *notif)
 }
 
 /* Enqueue one live-query event. Atomic-safe, never sleeps. */
+/* The "device" message field is the volume's st_dev as userland stats it
+ * (node_ref.device, fs_stat_dev), per btrfs subvolume. */
+static inline dev_t nm_wire_dev(dev_t vol_dev)
+{
+	return new_encode_dev(vol_dev);
+}
+
 static void nm_queue_query_event(u32 opcode, dev_t device,
 	struct dentry *dentry, struct inode *inode, const char *name,
 	bool leaving)
@@ -1189,8 +1198,7 @@ struct listener_snapshot {
 	const struct cred *cred;
 	struct mnt_idmap  *idmap;
 	bool    is_tagalong;
-	dev_t   tagalong_dev;
-	ino_t   tagalong_ino;
+	const struct inode *tagalong_iptr;
 	bool    tagalong_armed;
 };
 
@@ -1204,8 +1212,7 @@ listener_snap_copy(struct listener_snapshot *s,
 	s->cred = l->cred ? get_cred(l->cred) : NULL;
 	s->idmap = l->idmap;
 	s->is_tagalong = l->is_tagalong;
-	s->tagalong_dev = l->tagalong_dev;
-	s->tagalong_ino = l->tagalong_ino;
+	s->tagalong_iptr = l->tagalong_iptr;
 	s->tagalong_armed = l->tagalong_armed;
 }
 
@@ -1307,9 +1314,8 @@ static void dispatch_pending_move_from_only(struct pending_move *pm)
 		 * timed-out move was for their child; pending_move carries the
 		 * child's (dev, ino). */
 		if (snap[i].is_tagalong) {
-			if (pm->child_ino == 0
-			    || snap[i].tagalong_dev != pm->child_device
-			    || snap[i].tagalong_ino != pm->child_ino)
+			if (!pm->child_iptr
+			    || snap[i].tagalong_iptr != pm->child_iptr)
 				continue;
 		}
 		if (!(lflags & (B_WATCH_NAME | B_WATCH_DIRECTORY
@@ -1406,18 +1412,15 @@ static struct nm_child_dir *nm_cdir_join(struct nexus_mark *mark,
 
 	if (dir || mark->cdir_dead)
 		return dir;
-	dir = nm_cdir_find(mark->device, mark->inode, mark->iptr);
+	dir = nm_cdir_find(mark->iptr);
 	if (!dir) {
 		if (!newdir || !*newdir)
 			return NULL;
 		dir = *newdir;
 		*newdir = NULL;
-		dir->device = mark->device;
-		dir->ino = mark->inode;
 		dir->iptr = mark->iptr;
 		INIT_LIST_HEAD(&dir->entries);
-		hash_add(nm_child_dirs, &dir->hash,
-			(u32)(dir->ino ^ dir->device));
+		hash_add(nm_child_dirs, &dir->hash, hash_ptr(dir->iptr, 32));
 	}
 	dir->nmarks++;
 	mark->cdir = dir;
@@ -1553,7 +1556,8 @@ static int32_t nm_mark_lookup_child_vref(struct nexus_mark *mark,
  * fd_map_lock. */
 /* The cached alias of @inode that is entry @name of directory @dir_ino, or
  * NULL. Another hard link's alias must not stand in for it. */
-static struct dentry *nm_alias_in_dir(struct inode *inode, ino_t dir_ino,
+static struct dentry *nm_alias_in_dir(struct inode *inode,
+	const struct inode *dir,
 	const char *name)
 {
 	struct dentry *d, *found = NULL;
@@ -1563,7 +1567,7 @@ static struct dentry *nm_alias_in_dir(struct inode *inode, ino_t dir_ino,
 		spin_lock(&d->d_lock);
 		if (!d_unhashed(d) && d->d_parent != d
 		    && d_inode(d->d_parent)
-		    && d_inode(d->d_parent)->i_ino == dir_ino
+		    && d_inode(d->d_parent) == dir
 		    && (!name || !strcmp((const char *)d->d_name.name, name))) {
 			found = dget_dlock(d);
 			spin_unlock(&d->d_lock);
@@ -1587,8 +1591,8 @@ static int32_t nm_child_vref_mint(struct nexus_mark *mark,
 	if (!name || !name[0])
 		return -1;
 
-	if (!ev_dentry && inode && inode->i_sb->s_dev == mark->device) {
-		alias = nm_alias_in_dir(inode, mark->inode, name);
+	if (!ev_dentry && inode && inode->i_sb == mark->sb) {
+		alias = nm_alias_in_dir(inode, mark->iptr, name);
 		ev_dentry = alias;
 	}
 
@@ -1602,7 +1606,7 @@ static int32_t nm_child_vref_mint(struct nexus_mark *mark,
 	mnt = ev_mnt ? ev_mnt : mark->mnt;
 	if (ev_dentry && d_inode(ev_dentry) && mnt
 			&& (ev_mnt != NULL
-				|| ev_dentry->d_sb->s_dev == mark->device)) {
+				|| ev_dentry->d_sb == mark->sb)) {
 		struct path p = { .mnt = mnt, .dentry = ev_dentry };
 		id = nexus_vref_create_from_path(&p, NM_CHILD_VREF_MODE);
 	}
@@ -1619,11 +1623,7 @@ static int32_t nm_mark_take_child_vref(struct nexus_mark *mark,
 /* Does vref @id pin @inode? Unknown identity counts as a mismatch. */
 static bool nm_vref_pins_inode(int32_t id, struct inode *inode)
 {
-	dev_t vdev = 0;
-	ino_t vino = 0;
-
-	return nexus_vref_pinned_inode(id, &vdev, &vino)
-		&& vdev == inode->i_sb->s_dev && vino == inode->i_ino;
+	return nexus_vref_pinned_iptr(id) == inode;
 }
 
 /* Forget the cached vref for @name and release its reference. Messages
@@ -1767,16 +1767,15 @@ static int32_t nm_mark_take_child_vref(struct nexus_mark *mark,
 /* Cached child vref, only if it pins a different inode than the one moved
  * onto it (the replaced node). Returns its reference and identity, or -1. */
 static int32_t nm_mark_take_child_vref_if_other(struct nexus_mark *mark,
-	const char *name, struct inode *inode, dev_t *vdev, ino_t *vino)
+	const char *name, struct inode *inode, const struct inode **viptr)
 {
 	int32_t id, taken;
 
 	id = nm_mark_lookup_child_vref(mark, name);
 	if (id < 0 || !inode)
 		return -1;
-	if (!nexus_vref_pinned_inode(id, vdev, vino))
-		return -1;
-	if (*vdev == inode->i_sb->s_dev && *vino == inode->i_ino)
+	*viptr = nexus_vref_pinned_iptr(id);
+	if (!*viptr || *viptr == inode)
 		return -1;
 	taken = nm_mark_take_child_vref(mark, name);
 	if (taken != id) {
@@ -1798,16 +1797,15 @@ static struct inode *nm_rename_target(const void *data, int data_type)
 }
 
 /* Unlinked child: nothing to mint; use its own mark's vref if watched. */
-static int32_t nm_inode_mark_vref(dev_t device, ino_t ino)
+static int32_t nm_inode_mark_vref(const struct inode *ip)
 {
 	struct nexus_mark *m;
 	int32_t id = -1;
 	unsigned long flags;
 
 	spin_lock_irqsave(&marks_hash_lock, flags);
-	hlist_for_each_entry(m, &marks_hash[hash_dev_ino(device, ino)],
-			hash_node) {
-		if (m->device == device && m->inode == ino) {
+	hlist_for_each_entry(m, &marks_hash[hash_iptr(ip)], hash_node) {
+		if (m->iptr == ip) {
 			id = m->vref_id;
 			break;
 		}
@@ -1819,15 +1817,14 @@ static int32_t nm_inode_mark_vref(dev_t device, ino_t ino)
 	return id;
 }
 
-static void nm_mark_unlink_reported(dev_t device, ino_t ino)
+static void nm_mark_unlink_reported(const struct inode *ip)
 {
 	struct nexus_mark *m;
 	unsigned long flags;
 
 	spin_lock_irqsave(&marks_hash_lock, flags);
-	hlist_for_each_entry(m, &marks_hash[hash_dev_ino(device, ino)],
-			hash_node) {
-		if (m->device == device && m->inode == ino)
+	hlist_for_each_entry(m, &marks_hash[hash_iptr(ip)], hash_node) {
+		if (m->iptr == ip)
 			WRITE_ONCE(m->unlink_reported, true);
 	}
 	spin_unlock_irqrestore(&marks_hash_lock, flags);
@@ -1848,7 +1845,7 @@ static int32_t nm_mark_take_or_mint_child_vref(struct nexus_mark *mark,
 	if (id < 0)
 		id = nm_child_vref_mint(mark, ev_dentry, ev_mnt, inode, name);
 	if (id < 0 && inode)
-		id = nm_inode_mark_vref(inode->i_sb->s_dev, inode->i_ino);
+		id = nm_inode_mark_vref(inode);
 	return id;
 }
 
@@ -1856,16 +1853,15 @@ struct nm_new_name {
 	char name[NAME_MAX + 1];
 };
 
-static bool nm_dir_has_mark(dev_t device, ino_t ino)
+static bool nm_dir_has_mark(const struct inode *ip)
 {
 	struct nexus_mark *m;
 	bool found = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&marks_hash_lock, flags);
-	hlist_for_each_entry(m, &marks_hash[hash_dev_ino(device, ino)],
-			hash_node) {
-		if (m->device == device && m->inode == ino) {
+	hlist_for_each_entry(m, &marks_hash[hash_iptr(ip)], hash_node) {
+		if (m->iptr == ip) {
 			found = true;
 			break;
 		}
@@ -1889,7 +1885,7 @@ static int32_t nm_move_unwatched_dest(struct nexus_mark *mark,
 	unsigned int nofs;
 
 	*dest_dir = NULL;
-	if (!child && inode && inode->i_sb->s_dev == mark->device) {
+	if (!child && inode && inode->i_sb == mark->sb) {
 		alias = d_find_alias(inode);
 		child = alias;
 	}
@@ -1897,9 +1893,9 @@ static int32_t nm_move_unwatched_dest(struct nexus_mark *mark,
 		goto out;
 
 	pd = dget_parent(child);
-	if (d_inode(pd) && d_inode(pd)->i_ino != mark->inode
-	    && pd->d_sb->s_dev == mark->device
-	    && !nm_dir_has_mark(mark->device, d_inode(pd)->i_ino)) {
+	if (d_inode(pd) && d_inode(pd) != mark->iptr
+	    && pd->d_sb == mark->sb
+	    && !nm_dir_has_mark(d_inode(pd))) {
 		struct path p = { .mnt = mnt, .dentry = pd };
 
 		nofs = memalloc_nofs_save();
@@ -2043,8 +2039,8 @@ static void nm_handle_rename(struct fsnotify_group *group,
 		newp = dget_parent(moved);
 		minode = d_inode(moved);
 		is_new_parent = d_inode(newp)
-			&& d_inode(newp)->i_ino == mark->inode
-			&& newp->d_sb->s_dev == mark->device;
+			&& d_inode(newp) == mark->iptr
+			&& newp->d_sb == mark->sb;
 		dput(newp);
 
 		nm_dbg("FS_RENAME mark_ino=%lu iter_type=%d dir_ino=%lu "
@@ -2055,9 +2051,9 @@ static void nm_handle_rename(struct fsnotify_group *group,
 
 		if (!is_new_parent || !minode || !mark->mnt
 		    || mark->vref_id < 0
-		    || old_dir->i_ino == mark->inode
-		    || old_dir->i_sb->s_dev != mark->device
-		    || nm_dir_has_mark(mark->device, old_dir->i_ino))
+		    || old_dir == mark->iptr
+		    || old_dir->i_sb != mark->sb
+		    || nm_dir_has_mark(old_dir))
 			continue;
 
 		spin_lock(&moved->d_lock);
@@ -2101,15 +2097,14 @@ static void nm_handle_rename(struct fsnotify_group *group,
 
 			for (i = 0; i < count; i++) {
 				if (snap[i].is_tagalong
-				    && (snap[i].tagalong_dev != minode->i_sb->s_dev
-					|| snap[i].tagalong_ino != minode->i_ino))
+				    && snap[i].tagalong_iptr != minode)
 					continue;
 				if (!(snap[i].flags & (B_WATCH_NAME
 						| B_WATCH_DIRECTORY
 						| B_WATCH_CHILDREN)))
 					continue;
 				/* No source dentry held here. */
-				nm_queue_move_out(mark->device, from_vref,
+				nm_queue_move_out(nm_wire_dev(mark->vol_dev), from_vref,
 					old_name, mark->vref_id, new_name,
 					child_vref, snap[i].port,
 					snap[i].token, snap[i].cred,
@@ -2308,7 +2303,6 @@ static void nm_sb_freeing_mark(struct fsnotify_mark *mark,
 		list_del_rcu(&w->list);
 	}
 	spin_unlock(&nm_sb_list_lock);
-	nexus_index_sb_gone(w->sb);
 	fsnotify_put_mark(mark);
 }
 
@@ -2338,6 +2332,9 @@ bool nexus_nm_sb_watch_get(struct super_block *sb)
 	bool ok = false;
 
 	if (!nm_sb_group || !sb)
+		return false;
+	/* Events find the superblock's state, so it must exist first. */
+	if (!nexus_sb_get(sb))
 		return false;
 
 	mutex_lock(&nm_sb_lock);
@@ -2509,6 +2506,129 @@ static void nm_sb_watch_exit(void)
 	rcu_barrier();
 }
 
+/* Every superblock that gets per-volume state carries a mask-0 mark in its
+ * own group, so freeing_mark runs at its teardown whether or not it is
+ * watched. It holds no dentry. */
+struct nm_life_mark {
+	struct list_head	list;
+	struct super_block	*sb;
+	bool			listed;
+	struct fsnotify_mark	fs_mark;
+};
+
+static struct fsnotify_group *nm_life_group;
+static LIST_HEAD(nm_life_marks);
+static DEFINE_MUTEX(nm_life_lock);
+static DEFINE_SPINLOCK(nm_life_list_lock);
+
+static int nm_life_handle_event(struct fsnotify_group *group, u32 mask,
+	const void *data, int data_type, struct inode *dir,
+	const struct qstr *file_name, u32 cookie,
+	struct fsnotify_iter_info *iter_info)
+{
+	return 0;
+}
+
+static void nm_life_freeing_mark(struct fsnotify_mark *mark,
+	struct fsnotify_group *group)
+{
+	struct nm_life_mark *w = container_of(mark, struct nm_life_mark,
+		fs_mark);
+
+	spin_lock(&nm_life_list_lock);
+	if (w->listed) {
+		w->listed = false;
+		list_del(&w->list);
+	}
+	spin_unlock(&nm_life_list_lock);
+	nexus_sb_gone(w->sb);
+	fsnotify_put_mark(mark);
+}
+
+static void nm_life_free_mark(struct fsnotify_mark *mark)
+{
+	kfree(container_of(mark, struct nm_life_mark, fs_mark));
+}
+
+static const struct fsnotify_ops nm_life_ops = {
+	.handle_event = nm_life_handle_event,
+	.freeing_mark = nm_life_freeing_mark,
+	.free_mark = nm_life_free_mark,
+};
+
+/* Make sure sb's teardown reaches its nexus_sb. 0 when it will. */
+int nexus_nm_sb_life_ensure(struct super_block *sb)
+{
+	struct nm_life_mark *w;
+	int ret = 0;
+
+	if (!nm_life_group || !sb)
+		return -ENODEV;
+
+	mutex_lock(&nm_life_lock);
+	spin_lock(&nm_life_list_lock);
+	list_for_each_entry(w, &nm_life_marks, list) {
+		if (w->sb == sb) {
+			spin_unlock(&nm_life_list_lock);
+			goto out;
+		}
+	}
+	spin_unlock(&nm_life_list_lock);
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	fsnotify_init_mark(&w->fs_mark, nm_life_group);
+	w->fs_mark.mask = 0;
+	w->sb = sb;
+	w->listed = true;
+	spin_lock(&nm_life_list_lock);
+	list_add_tail(&w->list, &nm_life_marks);
+	spin_unlock(&nm_life_list_lock);
+	/* Listed first: the mark is live as soon as add succeeds. */
+	ret = fsnotify_add_mark(&w->fs_mark, sb, FSNOTIFY_OBJ_TYPE_SB, 0);
+	if (ret) {
+		spin_lock(&nm_life_list_lock);
+		if (w->listed) {
+			w->listed = false;
+			list_del(&w->list);
+		}
+		spin_unlock(&nm_life_list_lock);
+		fsnotify_put_mark(&w->fs_mark);
+	}
+out:
+	mutex_unlock(&nm_life_lock);
+	return ret;
+}
+
+static void nm_life_exit(void)
+{
+	struct nm_life_mark *w;
+
+	if (!nm_life_group)
+		return;
+	for (;;) {
+		spin_lock(&nm_life_list_lock);
+		w = list_first_entry_or_null(&nm_life_marks,
+			struct nm_life_mark, list);
+		if (w) {
+			w->listed = false;
+			list_del(&w->list);
+			refcount_inc(&w->fs_mark.refcnt);
+		}
+		spin_unlock(&nm_life_list_lock);
+		if (!w)
+			break;
+		fsnotify_destroy_mark(&w->fs_mark, nm_life_group);
+		fsnotify_put_mark(&w->fs_mark);
+	}
+	fsnotify_wait_marks_destroyed();
+	fsnotify_put_group(nm_life_group);
+	nm_life_group = NULL;
+}
+
 static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 	const void *data, int data_type, struct inode *dir,
 	const struct qstr *file_name, uint32_t cookie,
@@ -2674,6 +2794,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 		mark = get_nexus_mark(fs_mark);
 		node_vref_id = mark->vref_id;
+		/* Child events carry the watched mark's volume. */
+		device = nm_wire_dev(mark->vol_dev);
 
 		bool mark_is_dir = dir && mark->iptr == dir;
 
@@ -2797,10 +2919,9 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 		 * removed; its own FS_DELETE_SELF never comes while the watch
 		 * pins it. */
 		if ((mask & FS_MOVED_TO) && mark_is_dir && name && name[0]) {
-			dev_t vdev = 0;
-			ino_t vino = 0;
+			const struct inode *viptr = NULL;
 			int32_t victim = nm_mark_take_child_vref_if_other(mark,
-				name, inode, &vdev, &vino);
+				name, inode, &viptr);
 			struct inode *target = nm_rename_target(data, data_type);
 
 			/* Unknown to the mark, pin its unhashed dentry. */
@@ -2812,10 +2933,8 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						NULL, target, name);
 					dput(alias);
 				}
-				if (victim >= 0) {
-					vdev = target->i_sb->s_dev;
-					vino = target->i_ino;
-				}
+				if (victim >= 0)
+					viptr = target;
 			}
 
 			if (victim >= 0) {
@@ -2828,8 +2947,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					struct kmsg_builder msg;
 
 					if (snap[i].is_tagalong) {
-						if (snap[i].tagalong_dev != vdev
-						    || snap[i].tagalong_ino != vino)
+						if (snap[i].tagalong_iptr != viptr)
 							continue;
 					} else if (!(snap[i].flags & (B_WATCH_DIRECTORY
 							| B_WATCH_CHILDREN)))
@@ -2848,7 +2966,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 						snap[i].token, snap[i].cred, snap[i].idmap,
 						NM_CHK_DIR_READ, parent_dentry, NULL);
 					if (snap[i].is_tagalong)
-						nm_mark_unlink_reported(vdev, vino);
+						nm_mark_unlink_reported(viptr);
 				}
 				nexus_vref_drop_kernel_ref(victim);
 			}
@@ -2865,8 +2983,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 			 * child in the same dir. */
 			if (snap[i].is_tagalong) {
 				if (!inode
-				    || snap[i].tagalong_dev != inode->i_sb->s_dev
-				    || snap[i].tagalong_ino != inode->i_ino)
+				    || snap[i].tagalong_iptr != inode)
 					continue;
 			}
 
@@ -2944,8 +3061,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 					nm_record_lost(port, token);
 					if (snap[i].is_tagalong)
 						nm_mark_unlink_reported(
-							snap[i].tagalong_dev,
-							snap[i].tagalong_ino);
+							snap[i].tagalong_iptr);
 					continue;
 				}
 
@@ -2964,8 +3080,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 				snap[i].cred, snap[i].idmap, NM_CHK_DIR_READ, parent_dentry, NULL);
 				if (snap[i].is_tagalong)
 					nm_mark_unlink_reported(
-						snap[i].tagalong_dev,
-						snap[i].tagalong_ino);
+						snap[i].tagalong_iptr);
 			}
 
 			/* Only the directory's mark has the right from/to dirs. */
@@ -3030,10 +3145,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 							? dget(parent_dentry)
 							: NULL;
 						pm->old_device = device;
-						pm->child_device = inode
-							? inode->i_sb->s_dev : 0;
-						pm->child_ino = inode
-							? inode->i_ino : 0;
+						pm->child_iptr = inode;
 						refcount_inc(&mark->fs_mark.refcnt);
 						pm->expires = jiffies +
 							msecs_to_jiffies(MOVE_TIMEOUT_MS);
@@ -3327,15 +3439,14 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 	if (dir && !parent_in_iter) {
 		struct nexus_mark *parent_mark;
-		uint32_t phash = hash_dev_ino(device, dir->i_ino);
+		uint32_t phash = hash_iptr(dir);
 		struct nexus_mark *pm_iter;
 		unsigned long hlflags;
 
 		parent_mark = NULL;
 		spin_lock_irqsave(&marks_hash_lock, hlflags);
 		hlist_for_each_entry(pm_iter, &marks_hash[phash], hash_node) {
-			if (pm_iter->device == device &&
-			    pm_iter->inode == dir->i_ino) {
+			if (pm_iter->iptr == dir) {
 				if (!refcount_inc_not_zero(&pm_iter->fs_mark.refcnt))
 					continue;
 				parent_mark = pm_iter;
@@ -3379,10 +3490,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 				if (psnap[pi].is_tagalong) {
 					if (!inode
-					    || psnap[pi].tagalong_dev
-						!= inode->i_sb->s_dev
-					    || psnap[pi].tagalong_ino
-						!= inode->i_ino)
+					    || psnap[pi].tagalong_iptr != inode)
 						continue;
 				} else if (!(pflags & B_WATCH_CHILDREN)) {
 					continue;
@@ -3580,8 +3688,7 @@ static int nexus_handle_event(struct fsnotify_group *group, uint32_t mask,
 
 			if (ssnap[si].is_tagalong) {
 				if (!inode
-				    || ssnap[si].tagalong_dev != inode->i_sb->s_dev
-				    || ssnap[si].tagalong_ino != inode->i_ino)
+				    || ssnap[si].tagalong_iptr != inode)
 					continue;
 			} else if (!(lflags2 & (B_WATCH_NAME | B_WATCH_DIRECTORY
 						| B_WATCH_CHILDREN))) {
@@ -3658,7 +3765,7 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 	 * shift across kernel versions and which silently misses on 6.12,
 	 * leaking a fresh mark per call. */
 	struct nexus_mark *existing;
-	uint32_t h = hash_dev_ino(inode->i_sb->s_dev, inode->i_ino);
+	uint32_t h = hash_iptr(inode);
 	unsigned long hflags;
 
 	spin_lock_irqsave(&marks_hash_lock, hflags);
@@ -3693,6 +3800,8 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 	spin_lock_init(&mark->lock);
 
 	mark->device = inode->i_sb->s_dev;
+	mark->vol_dev = nexus_inode_vol_dev(inode);
+	mark->sb = inode->i_sb;
 	mark->inode = inode->i_ino;
 	mark->iptr = inode;
 	mark->is_dir = S_ISDIR(inode->i_mode);
@@ -3749,7 +3858,7 @@ static struct nexus_mark *find_or_create_mark(struct inode *inode,
 	}
 
 	unsigned long flags;
-	uint32_t hash = hash_dev_ino(mark->device, mark->inode);
+	uint32_t hash = hash_iptr(mark->iptr);
 	spin_lock_irqsave(&marks_hash_lock, flags);
 	hlist_add_head(&mark->hash_node, &marks_hash[hash]);
 	spin_unlock_irqrestore(&marks_hash_lock, flags);
@@ -3847,8 +3956,7 @@ static int nm_tagalong_install(struct vfsmount *mnt, struct dentry *fdent,
 		/* An explicit parent watch covers us; so does a tagalong
 		 * already installed for this child (duplicate watch). */
 		if (!l->is_tagalong
-		    || (l->tagalong_dev == inode->i_sb->s_dev
-			&& l->tagalong_ino == inode->i_ino)) {
+		    || l->tagalong_iptr == inode) {
 			existing = l;
 			break;
 		}
@@ -3866,8 +3974,7 @@ static int nm_tagalong_install(struct vfsmount *mnt, struct dentry *fdent,
 			tagalong->cred = get_cred(cred);
 			tagalong->idmap = idmap;
 			tagalong->is_tagalong = true;
-			tagalong->tagalong_dev = inode->i_sb->s_dev;
-			tagalong->tagalong_ino = inode->i_ino;
+			tagalong->tagalong_iptr = inode;
 			spin_lock_irqsave(&pmark->lock, flags);
 			list_add(&tagalong->list, &pmark->listeners);
 			spin_unlock_irqrestore(&pmark->lock, flags);
@@ -3896,12 +4003,13 @@ static int nm_tagalong_install(struct vfsmount *mnt, struct dentry *fdent,
 	return ret;
 }
 
-/* Remove the tag-along for child (dev, ino) / port / token from whichever
+/* Remove the tag-along for child / port / token from whichever
  * parent mark holds it, except from `keep`. Caller holds mark_mutex. An
  * emptied mark is returned referenced in *destroy for the caller to
  * destroy after dropping the mutex. */
-static bool nm_tagalong_remove_locked(dev_t dev, ino_t ino, port_id port,
-	uint32_t token, ino_t keep_ino, struct fsnotify_mark **destroy)
+static bool nm_tagalong_remove_locked(const struct inode *child,
+	port_id port, uint32_t token, const struct inode *keep,
+	struct fsnotify_mark **destroy)
 {
 	struct fsnotify_mark *pfm;
 	unsigned long flags;
@@ -3911,14 +4019,13 @@ static bool nm_tagalong_remove_locked(dev_t dev, ino_t ino, port_id port,
 		struct nexus_listener *pl, *ptmp;
 		bool removed_here = false;
 
-		if (keep_ino && pmark->device == dev && pmark->inode == keep_ino)
+		if (keep && pmark->iptr == keep)
 			continue;
 		spin_lock_irqsave(&pmark->lock, flags);
 		list_for_each_entry_safe(pl, ptmp, &pmark->listeners, list) {
 			if (pl->is_tagalong && pl->port == port
 			    && pl->token == token
-			    && pl->tagalong_dev == dev
-			    && pl->tagalong_ino == ino) {
+			    && pl->tagalong_iptr == child) {
 				list_del(&pl->list);
 				nm_listener_free(pl);
 				removed_here = true;
@@ -3962,8 +4069,8 @@ static void nm_tagalong_rehome(struct nexus_mark *mark, struct inode *inode,
 		return;
 	}
 	mutex_lock(&nexus_fsn_group->mark_mutex);
-	nm_tagalong_remove_locked(inode->i_sb->s_dev, inode->i_ino, port,
-		token, d_inode(pdent)->i_ino, &destroy);
+	nm_tagalong_remove_locked(inode, port, token, d_inode(pdent),
+		&destroy);
 	mutex_unlock(&nexus_fsn_group->mark_mutex);
 	if (destroy) {
 		fsnotify_destroy_mark(destroy, nexus_fsn_group);
@@ -4277,15 +4384,30 @@ static int nexus_stop_watching(struct nexus_unwatch_fd __user *exchange)
 
 	struct fsnotify_mark *to_destroy = NULL;
 	struct fsnotify_mark *tagalong_parent_to_destroy = NULL;
+	const struct inode *unwatch_iptr = NULL;
+	const struct inode *by_fd = NULL;
+
+	if (req.device == NEXUS_UNWATCH_BY_FD) {
+		struct file *f = fget_raw((unsigned int)req.node);
+
+		if (!f)
+			return -EBADF;
+		/* Identity only; the mark, if any, pins the inode. */
+		by_fd = file_inode(f);
+		fput(f);
+	}
 
 	nm_dbg_lock("nexus_stop_watching: acquiring mark_mutex\n");
 	mutex_lock(&nexus_fsn_group->mark_mutex);
 
 	list_for_each_entry(fs_mark, &nexus_fsn_group->marks_list, g_list) {
 		mark = get_nexus_mark(fs_mark);
-		if (mark->device != (dev_t)req.device || mark->inode != (ino_t)req.node)
+		if (by_fd ? mark->iptr != by_fd
+		    : (mark->vol_dev != (dev_t)req.device
+		       || mark->inode != (ino_t)req.node))
 			continue;
 
+		unwatch_iptr = mark->iptr;
 		nm_dbg_lock("nexus_stop_watching: acquiring mark->lock\n");
 		spin_lock_irqsave(&mark->lock, flags);
 
@@ -4318,9 +4440,8 @@ static int nexus_stop_watching(struct nexus_unwatch_fd __user *exchange)
 	 * The parent is unknown, so scan marks for a tagalong with matching
 	 * child key, port and token. A watch installs at most one. */
 	if (found)
-		nm_tagalong_remove_locked((dev_t)req.device, (ino_t)req.node,
-			req.port, req.token, 0,
-			&tagalong_parent_to_destroy);
+		nm_tagalong_remove_locked(unwatch_iptr, req.port, req.token,
+			NULL, &tagalong_parent_to_destroy);
 
 	mutex_unlock(&nexus_fsn_group->mark_mutex);
 
@@ -4590,9 +4711,8 @@ static void nm_xattr_notify_parent(struct inode *inode, const char *attr,
 	spin_unlock(&alias->d_lock);
 
 	spin_lock_irqsave(&marks_hash_lock, flags);
-	hlist_for_each_entry(found, &marks_hash[hash_dev_ino(pi->i_sb->s_dev,
-			pi->i_ino)], hash_node) {
-		if (found->device == pi->i_sb->s_dev && found->inode == pi->i_ino
+	hlist_for_each_entry(found, &marks_hash[hash_iptr(pi)], hash_node) {
+		if (found->iptr == pi
 		    && refcount_inc_not_zero(&found->fs_mark.refcnt)) {
 			pm = found;
 			break;
@@ -4629,7 +4749,7 @@ static void nm_xattr_notify_parent(struct inode *inode, const char *attr,
 			kmsg_init(&msg, buf, sizeof(buf), B_NODE_MONITOR);
 			kmsg_add_int32(&msg, "opcode", B_ATTR_CHANGED);
 			kmsg_add_uint64(&msg, "device",
-				(uint64_t)pm->device);
+				(uint64_t)nm_wire_dev(pm->vol_dev));
 			kmsg_add_noderef(&msg, "virtual:node", sentinel,
 				(int64_t)cvref);
 			if (attr && attr[0])
@@ -4693,14 +4813,13 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 		(unsigned long)inode->i_ino, name ? name : "(null)", cause);
 
 	struct nexus_mark *found;
-	uint32_t h = hash_dev_ino(inode->i_sb->s_dev, inode->i_ino);
+	uint32_t h = hash_iptr(inode);
 	unsigned long hflags;
 
 	mark = NULL;
 	spin_lock_irqsave(&marks_hash_lock, hflags);
 	hlist_for_each_entry(found, &marks_hash[h], hash_node) {
-		if (found->device == inode->i_sb->s_dev &&
-		    found->inode == inode->i_ino) {
+		if (found->iptr == inode) {
 			if (!refcount_inc_not_zero(&found->fs_mark.refcnt))
 				continue;
 			mark = found;
@@ -4722,7 +4841,7 @@ void nexus_nm_notify_xattr(struct inode *inode, const char *name, int cause)
 	nm_dbg_lock("nexus_nm_notify_xattr: acquiring mark->lock\n");
 	spin_lock_irqsave(&mark->lock, flags);
 	node_vref_id = mark->vref_id;
-	device = mark->device;
+	device = nm_wire_dev(mark->vol_dev);
 	list_for_each_entry(listener, &mark->listeners, list)
 		if (listener->flags & B_WATCH_ATTR)
 			snap_count++;
@@ -4905,6 +5024,12 @@ static int __init nexus_node_monitor_init(void)
 		nm_sb_group = NULL;
 	}
 
+	nm_life_group = fsnotify_alloc_group(&nm_life_ops, 0);
+	if (IS_ERR(nm_life_group)) {
+		nm_warn("sb lifetime group allocation failed\n");
+		nm_life_group = NULL;
+	}
+
 	if (nexus_register_team_exit(node_monitor_team_exit) < 0)
 		nm_warn("team-exit callback registration failed; "
 			"listeners from crashed teams will accumulate\n");
@@ -4929,6 +5054,7 @@ static int __init nexus_node_monitor_init(void)
 		nexus_query_exit();
 		nexus_volume_exit();
 		nm_sb_watch_exit();
+		nm_life_exit();
 		fsnotify_put_group(nexus_fsn_group);
 		destroy_workqueue(nm_dispatch_wq);
 		nm_dispatch_wq = NULL;
@@ -4976,6 +5102,7 @@ static void __exit nexus_node_monitor_exit(void)
 	nexus_query_exit();
 	nexus_volume_exit();
 	nm_sb_watch_exit();
+	nm_life_exit();
 
 	// Deregister miscdev first so no new ioctls land while we tear down.
 	nm_info("teardown step=misc_deregister\n");

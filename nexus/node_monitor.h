@@ -66,6 +66,8 @@ void nexus_nm_end_ioctl_notify(void);
 struct super_block;
 bool nexus_nm_sb_watch_get(struct super_block *sb);
 void nexus_nm_sb_watch_put(struct super_block *sb);
+/* Registers sb for teardown of its per-volume state (policy entries). */
+int nexus_nm_sb_life_ensure(struct super_block *sb);
 
 /* Watch marks pin their mount; unmount releases them. */
 struct vfsmount;
@@ -95,6 +97,9 @@ struct nexus_watch_fd {
 	int32_t		vref_id;	// originating vref id; -1 if unknown
 	int32_t		_pad;
 };
+
+/* device == NEXUS_UNWATCH_BY_FD: node is an open fd on the watched node. */
+#define NEXUS_UNWATCH_BY_FD	((uint64_t)-2)
 
 struct nexus_unwatch_fd {
 	uint64_t	device;

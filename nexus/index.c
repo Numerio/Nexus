@@ -1849,46 +1849,27 @@ static void idx_ensure_replayed_locked(struct idx_content_lock *lk,
 	}
 }
 
-/* Per-volume registry: the first index use on a volume takes one sb watch
- * reference, so foreign changes reach the index from then on. The entry
- * dies with the superblock. */
-struct idx_vol {
-	struct list_head	list;
-	struct super_block	*sb;
-	char			uuid[UUID_STR_LEN];
-	bool			conflict;
-	bool			pending;	/* rebuild waits for a path */
-};
-
-static LIST_HEAD(idx_vols);
-static DEFINE_SPINLOCK(idx_vols_lock);
+/* Index registry, kept in the superblock's nexus_sb: the first index use
+ * on a filesystem takes one sb watch reference, so foreign changes reach
+ * the index from then on. The entry dies with the superblock. */
 static DEFINE_MUTEX(idx_vols_create);
 
-/* Caller holds idx_vols_lock. */
-static struct idx_vol *idx_vol_lookup(struct super_block *sb)
-{
-	struct idx_vol *v;
-
-	list_for_each_entry(v, &idx_vols, list)
-		if (v->sb == sb)
-			return v;
-	return NULL;
-}
-
 /* Two live superblocks with one uuid would share a store directory:
- * both are refused. Caller holds idx_vols_lock. Returns true when a
+ * both are refused. Caller holds nexus_sbs_lock. Returns true when a
  * new conflict appeared. */
 static bool idx_vol_recompute_conflicts(void)
 {
-	struct idx_vol *a, *b;
+	struct nexus_sb *a, *b;
 	bool fresh = false;
 
-	list_for_each_entry(a, &idx_vols, list) {
+	list_for_each_entry(a, &nexus_sbs, list) {
 		bool c = false;
 
-		list_for_each_entry(b, &idx_vols, list)
-			if (a != b && !strncmp(a->uuid, b->uuid,
-						  UUID_STRING_LEN)) {
+		if (!a->registered)
+			continue;
+		list_for_each_entry(b, &nexus_sbs, list)
+			if (a != b && b->registered &&
+			    !strcmp(a->uuid, b->uuid)) {
 				c = true;
 				break;
 			}
@@ -1902,120 +1883,119 @@ static bool idx_vol_recompute_conflicts(void)
 /* -EOPNOTSUPP on a conflicting volume, so queries walk. */
 static int idx_vol_check(struct inode *inode)
 {
-	struct idx_vol *v;
+	struct nexus_sb *nsb;
+	unsigned long flags;
 	int ret = 0;
 
 	if (!inode || !inode->i_sb)
 		return 0;
 	if (nexus_volume_policy(inode) & NEXUS_VOLUME_POLICY_INDEX_OFF)
 		return -EOPNOTSUPP;
-	spin_lock(&idx_vols_lock);
-	v = idx_vol_lookup(inode->i_sb);
-	if (v && v->conflict)
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(inode->i_sb);
+	if (nsb && nsb->conflict)
 		ret = -EOPNOTSUPP;
-	spin_unlock(&idx_vols_lock);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	return ret;
 }
 
-static bool idx_vol_state_dirty(struct super_block *sb);
+static bool idx_sb_dirty(struct nexus_sb *nsb);
 static void idx_store_root_resolve(void);
-static void idx_vq_add(struct super_block *sb);
-static void idx_vq_remove(struct super_block *sb);
 
 static int idx_vol_register(struct inode *inode)
 {
 	struct super_block *sb;
-	struct idx_vol *v;
+	struct nexus_sb *nsb;
+	unsigned long flags;
 	bool fresh;
+	char uuid[UUID_STRING_LEN + 1];
 	int ret;
 
 	if (!inode || !inode->i_sb)
 		return -EINVAL;
 	sb = inode->i_sb;
 
-	spin_lock(&idx_vols_lock);
-	v = idx_vol_lookup(sb);
-	ret = (v && v->conflict) ? -EOPNOTSUPP : 0;
-	spin_unlock(&idx_vols_lock);
-	if (v)
+	nsb = nexus_sb_get(sb);
+	if (!nsb)
+		return -ENOMEM;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	ret = nsb->registered ? (nsb->conflict ? -EOPNOTSUPP : 0) : -EAGAIN;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	if (ret != -EAGAIN)
 		return ret;
 
-	v = kzalloc(sizeof(*v), GFP_KERNEL);
-	if (!v)
-		return -ENOMEM;
-	ret = nexus_uuid_for_inode(inode, v->uuid);
-	if (ret) {
-		kfree(v);
-		return (ret == -ENODATA) ? -EOPNOTSUPP : ret;
-	}
-	v->sb = sb;
-	v->pending = idx_vol_state_dirty(sb);
+	/* tmpfs, proc, sys and the like carry the zero uuid */
+	if (uuid_is_null((uuid_t *)&sb->s_uuid))
+		return -EOPNOTSUPP;
+	snprintf(uuid, sizeof(uuid), "%pUb", &sb->s_uuid);
 
 	mutex_lock(&idx_vols_create);
-	spin_lock(&idx_vols_lock);
-	if (idx_vol_lookup(sb)) {
-		spin_unlock(&idx_vols_lock);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	if (nsb->registered) {
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 		mutex_unlock(&idx_vols_create);
-		kfree(v);
 		return idx_vol_check(inode);
 	}
-	spin_unlock(&idx_vols_lock);
+	/* Queue first: the watch can deliver as soon as it is held. */
+	nsb->vq_on = true;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	if (idx_store_ctx_ok())
 		idx_store_root_resolve();
-	idx_vq_add(sb);
 	if (!nexus_nm_sb_watch_get(sb)) {
-		idx_vq_remove(sb);
+		spin_lock_irqsave(&nexus_sbs_lock, flags);
+		nsb->vq_on = false;
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 		mutex_unlock(&idx_vols_create);
-		kfree(v);
 		return -EOPNOTSUPP;
 	}
-	spin_lock(&idx_vols_lock);
-	list_add_tail(&v->list, &idx_vols);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	strscpy(nsb->uuid, uuid, sizeof(nsb->uuid));
+	nsb->pending = idx_sb_dirty(nsb);
+	nsb->registered = true;
 	fresh = idx_vol_recompute_conflicts();
-	ret = v->conflict ? -EOPNOTSUPP : 0;
-	spin_unlock(&idx_vols_lock);
+	ret = nsb->conflict ? -EOPNOTSUPP : 0;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	mutex_unlock(&idx_vols_create);
 	if (fresh)
 		pr_warn_ratelimited("nexus_idx: volumes share uuid %s, indexes disabled on both\n",
-				    v->uuid);
+				    uuid);
 	return ret;
 }
 
-/* A kick without a path could not walk: remember it for the next index
- * operation that has the volume's path. */
-static void idx_vol_set_pending(struct super_block *sb)
+/* A change that could not walk: remember it for the next index
+ * operation that has the volume's path. Callable from atomic context. */
+static void idx_vol_set_pending(struct nexus_sb *nsb)
 {
-	struct idx_vol *v;
+	unsigned long flags;
 
-	spin_lock(&idx_vols_lock);
-	v = idx_vol_lookup(sb);
-	if (v)
-		v->pending = true;
-	spin_unlock(&idx_vols_lock);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	if (nsb->registered)
+		nsb->pending = true;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 }
 
 static void idx_rebuild_volume(struct inode *vol, const struct path *root);
-static void idx_vol_state_drop(struct super_block *sb);
 
 /* Queue the rebuild a volume is waiting for, from the volume's own path. */
 static void idx_vol_path_take(struct super_block *sb, const struct path *vp)
 {
 	struct inode *vol = d_inode(vp->dentry);
-	struct idx_vol *v;
+	struct nexus_sb *nsb;
+	unsigned long flags;
 	bool take = false;
 
 	if (!vol)
 		return;
-	spin_lock(&idx_vols_lock);
-	v = idx_vol_lookup(sb);
-	if (v && v->pending && !v->conflict) {
-		v->pending = false;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(sb);
+	if (nsb && nsb->registered && nsb->pending && !nsb->conflict) {
+		nsb->pending = false;
 		take = true;
 	}
-	spin_unlock(&idx_vols_lock);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	if (take && !nexus_index_is_dirty(vol)) {
 		/* Another subvolume is the dirty one: keep waiting. */
-		idx_vol_set_pending(sb);
+		idx_vol_set_pending(nsb);
 		take = false;
 	}
 	if (take)
@@ -2050,32 +2030,10 @@ void nexus_index_query_hint(const struct path *root)
 	idx_vol_path_take(sb, root);
 }
 
-/* The superblock is going away and its watch with it (mark teardown). */
-static void idx_kicks_purge(struct super_block *sb);
-
 int nexus_index_vol_register(struct inode *volume_root)
 {
 	return idx_vol_register(volume_root);
 }
-
-void nexus_index_sb_gone(struct super_block *sb)
-{
-	struct idx_vol *v;
-
-	nexus_volume_policy_sb_gone(sb);
-	nexus_query_nested_sb_gone(sb);
-	idx_vol_state_drop(sb);
-	idx_vq_remove(sb);
-	idx_kicks_purge(sb);
-	spin_lock(&idx_vols_lock);
-	v = idx_vol_lookup(sb);
-	if (v)
-		list_del(&v->list);
-	idx_vol_recompute_conflicts();
-	spin_unlock(&idx_vols_lock);
-	kfree(v);
-}
-
 
 /* Foreign changes on a volume with an index in use are applied per inode by
  * a worker; the handler only queues. A full queue or a failed allocation
@@ -2091,32 +2049,9 @@ struct idx_qitem {
 	char			name[];		/* xattr events: index name */
 };
 
-struct idx_vq {
-	struct list_head	list;
-	struct super_block	*sb;
-	struct list_head	items;
-	unsigned int		n;
-	bool			draining;
-	bool			dying;
-	wait_queue_head_t	wq;
-};
-
-static LIST_HEAD(idx_vqs);
 static LIST_HEAD(idx_q_trash);
-static DEFINE_SPINLOCK(idx_vq_lock);
 static void idx_q_work_fn(struct work_struct *work);
 static DECLARE_WORK(idx_q_work, idx_q_work_fn);
-
-/* Caller holds idx_vq_lock. */
-static struct idx_vq *idx_vq_find(struct super_block *sb)
-{
-	struct idx_vq *q;
-
-	list_for_each_entry(q, &idx_vqs, list)
-		if (q->sb == sb)
-			return q;
-	return NULL;
-}
 
 static void idx_q_free_items(struct list_head *items)
 {
@@ -2130,54 +2065,37 @@ static void idx_q_free_items(struct list_head *items)
 	}
 }
 
-static void idx_vq_add(struct super_block *sb)
+/* The superblock is going away: drops what
+ * is queued and waits for a drain in progress, so no item outlives the
+ * superblock. */
+void nexus_index_sb_gone(struct nexus_sb *nsb)
 {
-	struct idx_vq *q, *dup;
-	unsigned long flags;
-
-	q = kzalloc(sizeof(*q), GFP_KERNEL);
-	if (!q)
-		return;
-	q->sb = sb;
-	INIT_LIST_HEAD(&q->items);
-	init_waitqueue_head(&q->wq);
-	spin_lock_irqsave(&idx_vq_lock, flags);
-	dup = idx_vq_find(sb);
-	if (!dup)
-		list_add_tail(&q->list, &idx_vqs);
-	spin_unlock_irqrestore(&idx_vq_lock, flags);
-	if (dup)
-		kfree(q);
-}
-
-/* Drops what is queued and waits for a drain in progress, so no item
- * outlives the superblock. */
-static void idx_vq_remove(struct super_block *sb)
-{
-	struct idx_vq *q;
 	struct idx_qitem *it, *tmp;
 	LIST_HEAD(drop);
 	unsigned long flags;
 
-	spin_lock_irqsave(&idx_vq_lock, flags);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
 	list_for_each_entry_safe(it, tmp, &idx_q_trash, list)
-		if (it->inode && it->inode->i_sb == sb)
+		if (it->inode && it->inode->i_sb == nsb->sb)
 			list_move(&it->list, &drop);
-	q = idx_vq_find(sb);
-	if (q) {
-		q->dying = true;
-		list_splice_init(&q->items, &drop);
-		q->n = 0;
-	}
-	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	nsb->vq_dying = true;
+	list_splice_init(&nsb->vq_items, &drop);
+	nsb->vq_n = 0;
+	nsb->registered = false;
+	idx_vol_recompute_conflicts();
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	idx_q_free_items(&drop);
-	if (!q)
-		return;
-	wait_event(q->wq, !READ_ONCE(q->draining));
-	spin_lock_irqsave(&idx_vq_lock, flags);
-	list_del(&q->list);
-	spin_unlock_irqrestore(&idx_vq_lock, flags);
-	kfree(q);
+	for (;;) {
+		bool busy;
+
+		spin_lock_irqsave(&nexus_sbs_lock, flags);
+		busy = nsb->vq_draining;
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+		if (!busy)
+			break;
+		wait_event_timeout(nsb->vq_wq, !READ_ONCE(nsb->vq_draining),
+				   HZ / 10);
+	}
 }
 
 /* The store's own directory, resolved once from init's view: changes
@@ -2210,10 +2128,10 @@ void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
 		       struct inode *dir, const char *xattr_name)
 {
 	struct idx_qitem *it, *last;
-	struct idx_vq *q;
+	struct nexus_sb *nsb;
 	const char *name = "";
 	unsigned long flags;
-	bool overflow = false;
+	bool overflow = false, q;
 
 	if (!inode || !inode->i_sb)
 		return;
@@ -2225,21 +2143,22 @@ void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
 			return;
 	}
 
-	spin_lock_irqsave(&idx_vq_lock, flags);
-	q = idx_vq_find(inode->i_sb);
-	if (q && q->dying) {
-		spin_unlock_irqrestore(&idx_vq_lock, flags);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(inode->i_sb);
+	q = nsb && nsb->vq_on;
+	if (q && nsb->vq_dying) {
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 		return;
 	}
-	if (q && !list_empty(&q->items)) {
-		last = list_last_entry(&q->items, struct idx_qitem, list);
+	if (q && !list_empty(&nsb->vq_items)) {
+		last = list_last_entry(&nsb->vq_items, struct idx_qitem, list);
 		if (last->op == op && last->ino == inode->i_ino
 		    && !strcmp(last->name, name)) {
-			spin_unlock_irqrestore(&idx_vq_lock, flags);
+			spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 			return;
 		}
 	}
-	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	if (!q)
 		goto dirty;
 
@@ -2262,23 +2181,23 @@ void nexus_index_event(struct inode *inode, int op, u64 parent_ino,
 		it->inode = igrab(dir);
 	}
 
-	spin_lock_irqsave(&idx_vq_lock, flags);
-	q = idx_vq_find(inode->i_sb);
-	if (!q || q->dying) {
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(inode->i_sb);
+	if (!nsb || !nsb->vq_on || nsb->vq_dying) {
 		list_add(&it->list, &idx_q_trash);
-		spin_unlock_irqrestore(&idx_vq_lock, flags);
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 		goto kick;
 	}
-	if (q->n >= IDX_Q_MAX) {
+	if (nsb->vq_n >= IDX_Q_MAX) {
 		overflow = true;
-		list_splice_init(&q->items, &idx_q_trash);
-		q->n = 0;
+		list_splice_init(&nsb->vq_items, &idx_q_trash);
+		nsb->vq_n = 0;
 		list_add(&it->list, &idx_q_trash);
 	} else {
-		list_add_tail(&it->list, &q->items);
-		q->n++;
+		list_add_tail(&it->list, &nsb->vq_items);
+		nsb->vq_n++;
 	}
-	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	if (overflow)
 		goto dirty;
 kick:
@@ -2286,13 +2205,13 @@ kick:
 	return;
 
 drop_all:
-	spin_lock_irqsave(&idx_vq_lock, flags);
-	q = idx_vq_find(inode->i_sb);
-	if (q) {
-		list_splice_init(&q->items, &idx_q_trash);
-		q->n = 0;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(inode->i_sb);
+	if (nsb) {
+		list_splice_init(&nsb->vq_items, &idx_q_trash);
+		nsb->vq_n = 0;
 	}
-	spin_unlock_irqrestore(&idx_vq_lock, flags);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	queue_work(nexus_wq, &idx_q_work);
 dirty:
 	nexus_index_mark_dirty_all(inode);
@@ -2534,34 +2453,34 @@ static void idx_q_work_fn(struct work_struct *work)
 {
 	idx_store_root_resolve();
 	for (;;) {
-		struct idx_vq *q, *found = NULL;
+		struct nexus_sb *nsb, *found = NULL;
 		LIST_HEAD(batch);
 		LIST_HEAD(trash);
 		unsigned long flags;
 
-		spin_lock_irqsave(&idx_vq_lock, flags);
+		spin_lock_irqsave(&nexus_sbs_lock, flags);
 		list_splice_init(&idx_q_trash, &trash);
-		list_for_each_entry(q, &idx_vqs, list) {
-			if (!list_empty(&q->items) && !q->draining
-			    && !q->dying) {
-				found = q;
+		list_for_each_entry(nsb, &nexus_sbs, list) {
+			if (!list_empty(&nsb->vq_items) && !nsb->vq_draining
+			    && !nsb->vq_dying) {
+				found = nsb;
 				break;
 			}
 		}
 		if (found) {
-			list_splice_init(&found->items, &batch);
-			found->n = 0;
-			found->draining = true;
+			list_splice_init(&found->vq_items, &batch);
+			found->vq_n = 0;
+			found->vq_draining = true;
 		}
-		spin_unlock_irqrestore(&idx_vq_lock, flags);
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 		idx_q_free_items(&trash);
 		if (!found)
 			break;
 		idx_q_drain(found->sb, &batch);
-		spin_lock_irqsave(&idx_vq_lock, flags);
-		found->draining = false;
-		spin_unlock_irqrestore(&idx_vq_lock, flags);
-		wake_up(&found->wq);
+		spin_lock_irqsave(&nexus_sbs_lock, flags);
+		found->vq_draining = false;
+		wake_up(&found->vq_wq);
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	}
 }
 
@@ -2992,313 +2911,151 @@ static int idx_enum_bridge_emit(const u8 *key, u32 key_len,
 	return 0;
 }
 
-/* Dirty state is per volume (superblock, plus the subvolume on btrfs), as
- * a generation pair: a foreign mutation bumps dirty_gen, a clean rebuild
+/* Dirty state is per nexus_vol (superblock, plus the subvolume on btrfs),
+ * as a generation pair: a foreign mutation bumps dirty_gen, a clean rebuild
  * batch that started at G sets clean_gen = G. A change whose subvolume
- * cannot be resolved (atomic context) bumps dirty_gen of the superblock's
- * IDX_SUBVOL_ALL record instead; each volume state keeps in ack_all the
- * value its rebuild started from and is dirty while that differs. A state
- * exists only while its volume is dirty or rebuilding, or once the
- * superblock record exists (it holds ack_all). */
-#define IDX_SUBVOL_ALL	((u64)-1)
-
-struct idx_vol_state {
-	struct list_head	list;
-	struct super_block	*sb;
-	u64			subvol;
-	int			dirty_gen;
-	int			clean_gen;
-	int			batch_gen;
-	int			ack_all;
-	int			batch_all;
-	int			inflight;
-	bool			failed;
-};
-
-static LIST_HEAD(idx_vol_states);
-static DEFINE_SPINLOCK(idx_vol_lock);
-
-struct idx_kick {
-	struct list_head	list;
-	struct inode		*vol;	/* s_root, igrab'd */
-};
-
-static LIST_HEAD(idx_kicks);
-static DEFINE_SPINLOCK(idx_kicks_lock);
-static void idx_dirty_work_fn(struct work_struct *work);
-static DECLARE_WORK(idx_dirty_work, idx_dirty_work_fn);
-
-/* Caller holds idx_vol_lock. */
-static struct idx_vol_state *idx_vol_find(struct super_block *sb, u64 subvol)
+ * cannot be resolved (atomic context) bumps the superblock's all_gen
+ * instead; each volume keeps in ack_all the value its rebuild started from
+ * and is dirty while that differs. */
+static bool idx_vs_dirty(const struct nexus_vol *vs, int all)
 {
-	struct idx_vol_state *vs;
-
-	list_for_each_entry(vs, &idx_vol_states, list)
-		if (vs->sb == sb && vs->subvol == subvol)
-			return vs;
-	return NULL;
+	return all != vs->ack_all || vs->dirty_gen != vs->clean_gen;
 }
 
-/* Caller holds idx_vol_lock. */
-static int idx_vol_all_gen(struct super_block *sb)
+/* A change nobody has rebuilt for yet: the registered superblock waits for
+ * its path. Callable from atomic context. */
+static void idx_dirty_kick(struct nexus_sb *nsb)
 {
-	struct idx_vol_state *vs = idx_vol_find(sb, IDX_SUBVOL_ALL);
-
-	return vs ? vs->dirty_gen : 0;
-}
-
-static bool idx_vs_dirty(const struct idx_vol_state *vs, int all)
-{
-	return all != (vs ? vs->ack_all : 0) ||
-	       (vs && vs->dirty_gen != vs->clean_gen);
-}
-
-/* The key of an inode's volume state. May sleep. */
-static int idx_vol_key(struct inode *inode, u64 *subvol)
-{
-	*subvol = 0;
-	if (!nexus_inode_is_btrfs(inode))
-		return 0;
-	return nexus_inode_subvol(inode, subvol);
-}
-
-static void idx_vol_state_drop(struct super_block *sb)
-{
-	struct idx_vol_state *vs, *tmp;
-	LIST_HEAD(drop);
-	unsigned long flags;
-
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	list_for_each_entry_safe(vs, tmp, &idx_vol_states, list)
-		if (vs->sb == sb)
-			list_move(&vs->list, &drop);
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
-	list_for_each_entry_safe(vs, tmp, &drop, list) {
-		list_del(&vs->list);
-		kfree(vs);
-	}
-}
-
-/* Drops the pending kicks of a superblock going away. */
-static void idx_kicks_purge(struct super_block *sb)
-{
-	struct idx_kick *k, *tmp;
-	LIST_HEAD(drop);
-	unsigned long flags;
-
-	spin_lock_irqsave(&idx_kicks_lock, flags);
-	list_for_each_entry_safe(k, tmp, &idx_kicks, list)
-		if (k->vol->i_sb == sb)
-			list_move(&k->list, &drop);
-	spin_unlock_irqrestore(&idx_kicks_lock, flags);
-	list_for_each_entry_safe(k, tmp, &drop, list) {
-		list_del(&k->list);
-		iput(k->vol);
-		kfree(k);
-	}
-	flush_work(&idx_dirty_work);
-}
-
-/* One pending kick per volume; callable from atomic context. */
-static void idx_dirty_kick(struct inode *inode)
-{
-	struct idx_kick *k, *it;
-	struct inode *vol;
-	unsigned long flags;
-
-	if (!inode || !inode->i_sb || !inode->i_sb->s_root)
-		return;
-	vol = inode->i_sb->s_root->d_inode;
-
-	spin_lock_irqsave(&idx_kicks_lock, flags);
-	list_for_each_entry(it, &idx_kicks, list) {
-		if (it->vol->i_sb == vol->i_sb) {
-			spin_unlock_irqrestore(&idx_kicks_lock, flags);
-			return;
-		}
-	}
-	spin_unlock_irqrestore(&idx_kicks_lock, flags);
-
-	k = kmalloc(sizeof(*k), GFP_ATOMIC);
-	if (!k)
-		return;
-	k->vol = igrab(vol);
-	if (!k->vol) {
-		kfree(k);
-		return;
-	}
-
-	spin_lock_irqsave(&idx_kicks_lock, flags);
-	list_for_each_entry(it, &idx_kicks, list) {
-		if (it->vol->i_sb == vol->i_sb) {
-			spin_unlock_irqrestore(&idx_kicks_lock, flags);
-			iput(k->vol);
-			kfree(k);
-			return;
-		}
-	}
-	list_add_tail(&k->list, &idx_kicks);
-	spin_unlock_irqrestore(&idx_kicks_lock, flags);
-	queue_work(nexus_wq, &idx_dirty_work);
-}
-
-/* Find or create the state. Caller holds idx_vol_lock. NULL on allocation
- * failure. */
-static struct idx_vol_state *idx_vol_get(struct super_block *sb, u64 subvol)
-{
-	struct idx_vol_state *vs = idx_vol_find(sb, subvol);
-
-	if (vs)
-		return vs;
-	vs = kzalloc(sizeof(*vs), GFP_ATOMIC);
-	if (!vs)
-		return NULL;
-	vs->sb = sb;
-	vs->subvol = subvol;
-	list_add(&vs->list, &idx_vol_states);
-	return vs;
-}
-
-static void idx_mark_dirty_key(struct inode *inode, u64 subvol)
-{
-	struct idx_vol_state *vs;
-	unsigned long flags;
-
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_get(inode->i_sb, subvol);
-	if (vs)
-		vs->dirty_gen++;
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
-	/* No state: the volume cannot be tracked, but the kick still repairs it. */
-	idx_dirty_kick(inode);
-}
-
-/* May sleep. */
-void nexus_index_mark_dirty(struct inode *inode)
-{
-	u64 subvol;
-
-	if (!inode || !inode->i_sb)
-		return;
-	if (idx_vol_key(inode, &subvol))
-		subvol = IDX_SUBVOL_ALL;
-	idx_mark_dirty_key(inode, subvol);
+	idx_vol_set_pending(nsb);
 }
 
 /* Every volume of the superblock; callable from atomic context. */
 void nexus_index_mark_dirty_all(struct inode *inode)
 {
+	struct nexus_sb *nsb;
+	unsigned long flags;
+
 	if (!inode || !inode->i_sb)
 		return;
-	idx_mark_dirty_key(inode, IDX_SUBVOL_ALL);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(inode->i_sb);
+	if (nsb) {
+		nsb->all_gen++;
+		if (nsb->registered)
+			nsb->pending = true;
+	}
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 }
 
-/* Any volume of the superblock has a change not yet rebuilt. */
-static bool idx_vol_state_dirty(struct super_block *sb)
+/* May sleep. A volume that cannot be resolved falls back to every volume
+ * of the superblock. */
+void nexus_index_mark_dirty(struct inode *inode)
 {
-	struct idx_vol_state *vs;
+	struct nexus_vol *vol;
 	unsigned long flags;
-	bool dirty = false;
-	int all;
 
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	all = idx_vol_all_gen(sb);
-	list_for_each_entry(vs, &idx_vol_states, list) {
-		if (vs->sb != sb)
-			continue;
-		if (vs->subvol == IDX_SUBVOL_ALL ? vs->dirty_gen != 0 :
-		    idx_vs_dirty(vs, all)) {
-			dirty = true;
-			break;
-		}
+	if (!inode || !inode->i_sb)
+		return;
+	vol = nexus_vol_get(inode);
+	if (!vol) {
+		nexus_index_mark_dirty_all(inode);
+		return;
 	}
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
-	return dirty;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	vol->dirty_gen++;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	idx_dirty_kick(vol->nsb);
+}
+
+/* Any volume of the superblock has a change not yet rebuilt. Caller holds
+ * nexus_sbs_lock. */
+static bool idx_sb_dirty(struct nexus_sb *nsb)
+{
+	struct nexus_vol *vs;
+
+	if (nsb->all_gen != 0)
+		return true;
+	list_for_each_entry(vs, &nsb->vols, list)
+		if (idx_vs_dirty(vs, nsb->all_gen))
+			return true;
+	return false;
 }
 
 bool nexus_index_is_dirty(struct inode *inode)
 {
-	struct idx_vol_state *vs;
+	struct nexus_vol *vol;
+	struct nexus_sb *nsb;
 	unsigned long flags;
 	bool dirty;
-	u64 subvol;
 
 	if (!inode || !inode->i_sb)
 		return false;
-	if (idx_vol_key(inode, &subvol))
-		return idx_vol_state_dirty(inode->i_sb);
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(inode->i_sb, subvol);
-	dirty = idx_vs_dirty(vs, idx_vol_all_gen(inode->i_sb));
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	vol = nexus_vol_get(inode);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	if (vol) {
+		dirty = idx_vs_dirty(vol, vol->nsb->all_gen);
+	} else {
+		nsb = nexus_sb_find(inode->i_sb);
+		dirty = nsb && idx_sb_dirty(nsb);
+	}
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	return dirty;
 }
 
 /* No rebuild in flight and none failed: the batch generation is clean. */
-static void idx_dirty_settle(struct inode *vol)
+static void idx_dirty_settle(struct inode *vol_inode)
 {
-	struct idx_vol_state *vs;
+	struct nexus_vol *vs = nexus_vol_get(vol_inode);
+	struct nexus_sb *nsb;
 	unsigned long flags;
 	bool dirty, rekick;
-	u64 subvol;
 	int all;
 
-	if (idx_vol_key(vol, &subvol))
+	if (!vs)
 		return;
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(vol->i_sb, subvol);
-	if (!vs || vs->inflight != 0 || vs->failed) {
-		spin_unlock_irqrestore(&idx_vol_lock, flags);
+	nsb = vs->nsb;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	if (vs->inflight != 0 || vs->failed) {
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 		return;
 	}
-	all = idx_vol_all_gen(vol->i_sb);
+	all = nsb->all_gen;
 	if (vs->batch_gen - vs->clean_gen > 0)
 		vs->clean_gen = vs->batch_gen;
 	vs->ack_all = vs->batch_all;
 	dirty = idx_vs_dirty(vs, all);
 	/* Other subvolumes may not have seen the superblock-wide change. */
-	rekick = dirty || (all != 0 && nexus_inode_is_btrfs(vol));
-	if (!dirty && all == 0) {
-		list_del(&vs->list);
-		kfree(vs);
-	}
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	rekick = dirty || (all != 0 && nexus_inode_is_btrfs(vol_inode));
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	if (rekick)
-		idx_dirty_kick(vol);
+		idx_dirty_kick(nsb);
 }
 
 void nexus_index_rebuild_begin(struct inode *vol)
 {
-	struct idx_vol_state *vs;
+	struct nexus_vol *vs = nexus_vol_get(vol);
 	unsigned long flags;
-	u64 subvol;
 
-	if (idx_vol_key(vol, &subvol))
+	if (!vs)
 		return;
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_get(vol->i_sb, subvol);
-	if (vs)
-		vs->inflight++;
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	vs->inflight++;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 }
 
 void nexus_index_rebuild_end(struct inode *vol, bool ok)
 {
-	struct idx_vol_state *vs;
+	struct nexus_vol *vs = nexus_vol_get(vol);
 	unsigned long flags;
-	u64 subvol;
 
-	if (idx_vol_key(vol, &subvol))
+	if (!vs)
 		return;
-	spin_lock_irqsave(&idx_vol_lock, flags);
-	vs = idx_vol_find(vol->i_sb, subvol);
-	if (vs) {
-		if (!ok)
-			vs->failed = true;
-		if (vs->inflight > 0)
-			vs->inflight--;
-	}
-	spin_unlock_irqrestore(&idx_vol_lock, flags);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	if (!ok)
+		vs->failed = true;
+	if (vs->inflight > 0)
+		vs->inflight--;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	idx_dirty_settle(vol);
 }
 
@@ -3343,8 +3100,7 @@ static bool idx_rebuild_all_actor(struct dir_context *ctx, const char *dname,
 	return true;
 }
 
-/* root is the volume's own path, or NULL when the caller has none: the
- * rebuild then waits in the registry for an operation that does. */
+/* root is the volume's own path. */
 static void idx_rebuild_volume(struct inode *vol, const struct path *root)
 {
 	struct idx_rebuild_all *ra;
@@ -3352,11 +3108,6 @@ static void idx_rebuild_volume(struct inode *vol, const struct path *root)
 	struct file *f;
 	const struct cred *old;
 	struct cred *c;
-
-	if (!root) {
-		idx_vol_set_pending(vol->i_sb);
-		return;
-	}
 
 	ra = kzalloc(sizeof(*ra), GFP_KERNEL);
 	uuid = kmalloc(UUID_STR_LEN, GFP_KERNEL);
@@ -3369,20 +3120,16 @@ static void idx_rebuild_volume(struct inode *vol, const struct path *root)
 		goto out;
 
 	{
-		struct idx_vol_state *vs;
+		struct nexus_vol *vs = nexus_vol_get(vol);
 		unsigned long flags;
-		u64 subvol;
 
-		if (idx_vol_key(vol, &subvol))
+		if (!vs)
 			goto out;
-		spin_lock_irqsave(&idx_vol_lock, flags);
-		vs = idx_vol_get(vol->i_sb, subvol);
-		if (vs) {
-			vs->batch_gen = vs->dirty_gen;
-			vs->batch_all = idx_vol_all_gen(vol->i_sb);
-			vs->failed = false;
-		}
-		spin_unlock_irqrestore(&idx_vol_lock, flags);
+		spin_lock_irqsave(&nexus_sbs_lock, flags);
+		vs->batch_gen = vs->dirty_gen;
+		vs->batch_all = vs->nsb->all_gen;
+		vs->failed = false;
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 	}
 
 	c = idx_store_creds(&old);
@@ -3427,25 +3174,6 @@ out:
 	kfree(dir);
 	kfree(uuid);
 	kfree(ra);
-}
-
-static void idx_dirty_work_fn(struct work_struct *work)
-{
-	for (;;) {
-		struct idx_kick *k;
-		unsigned long flags;
-
-		spin_lock_irqsave(&idx_kicks_lock, flags);
-		k = list_first_entry_or_null(&idx_kicks, struct idx_kick, list);
-		if (k)
-			list_del(&k->list);
-		spin_unlock_irqrestore(&idx_kicks_lock, flags);
-		if (!k)
-			break;
-		idx_rebuild_volume(k->vol, NULL);
-		iput(k->vol);
-		kfree(k);
-	}
 }
 
 static u64 idx_path_size(const char *path)
@@ -4074,22 +3802,11 @@ int nexus_index_init(void)
 
 void nexus_index_exit(void)
 {
-	cancel_work_sync(&idx_dirty_work);
 	cancel_work_sync(&idx_q_work);
 	idx_q_free_items(&idx_q_trash);
 	if (idx_store_root) {
 		dput(idx_store_root);
 		idx_store_root = NULL;
-	}
-	for (;;) {
-		struct idx_kick *k = list_first_entry_or_null(&idx_kicks,
-						struct idx_kick, list);
-
-		if (!k)
-			break;
-		list_del(&k->list);
-		iput(k->vol);
-		kfree(k);
 	}
 	/* Module exit: pop each lock under the spinlock, drain outside it. */
 	for (;;) {
@@ -4114,18 +3831,26 @@ void nexus_index_exit(void)
 		kfree(lk);
 	}
 
+	/* The registry's superblock watches; the entries die with their
+	 * lifetime marks. */
 	for (;;) {
-		struct idx_vol *v;
+		struct nexus_sb *nsb;
+		struct super_block *sb = NULL;
+		unsigned long flags;
 
-		spin_lock(&idx_vols_lock);
-		v = list_first_entry_or_null(&idx_vols, struct idx_vol, list);
-		if (v)
-			list_del(&v->list);
-		spin_unlock(&idx_vols_lock);
-		if (!v)
+		spin_lock_irqsave(&nexus_sbs_lock, flags);
+		list_for_each_entry(nsb, &nexus_sbs, list) {
+			if (nsb->registered) {
+				nsb->registered = false;
+				nsb->vq_on = false;
+				sb = nsb->sb;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+		if (!sb)
 			break;
-		nexus_nm_sb_watch_put(v->sb);
-		kfree(v);
+		nexus_nm_sb_watch_put(sb);
 	}
 
 	nexus_index_store_exit();

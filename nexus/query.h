@@ -29,11 +29,12 @@ void nexus_query_exit(void);
 long nexus_query_ioctl_open(unsigned long arg);
 
 struct super_block;
+struct q_nested_cache;
 
 /* Nested-subvolume cache: bump (atomic context) when a directory change
- * may move a subvolume root; drop a superblock's entries. */
+ * may move a subvolume root; drop a volume's entry. */
 void nexus_query_nested_bump(void);
-void nexus_query_nested_sb_gone(struct super_block *sb);
+void nexus_query_nested_put(struct q_nested_cache *c);
 
 /* True while a live query is registered. */
 bool nexus_query_have_live(void);

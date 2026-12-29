@@ -18,6 +18,7 @@
 #include "volume.h"
 #include "fs_caps.h"
 #include "index.h"
+#include "query.h"
 #include <linux/xattr.h>
 #include <linux/capability.h>
 #include <linux/slab.h>
@@ -87,13 +88,19 @@ bool nexus_inode_is_btrfs(struct inode *inode)
 	       inode->i_sb->s_magic == BTRFS_SUPER_MAGIC;
 }
 
-/* getattr takes only the dentry on btrfs, so no mount is needed. */
-int nexus_inode_subvol(struct inode *inode, u64 *id)
+/* One getattr gives a btrfs inode's subvolume id and its st_dev; it takes
+ * only the dentry, so no mount is needed. */
+static int nx_resolve(struct inode *inode, u64 *subvol, dev_t *dev)
 {
 	struct path path = { };
 	struct kstat stat;
-	int ret = -ENODATA;
+	int ret;
 
+	if (!nexus_inode_is_btrfs(inode)) {
+		*subvol = 0;
+		*dev = inode->i_sb->s_dev;
+		return 0;
+	}
 	if (!inode->i_op || !inode->i_op->getattr)
 		return -ENODATA;
 	path.dentry = d_find_any_alias(inode);
@@ -101,14 +108,33 @@ int nexus_inode_subvol(struct inode *inode, u64 *id)
 		return -ENODATA;
 	memset(&stat, 0, sizeof(stat));
 	ret = inode->i_op->getattr(&nop_mnt_idmap, &path, &stat,
-				   STATX_SUBVOL, AT_STATX_SYNC_AS_STAT);
+				   STATX_BASIC_STATS | STATX_SUBVOL,
+				   AT_STATX_SYNC_AS_STAT);
 	dput(path.dentry);
 	if (ret)
 		return ret;
 	if (!(stat.result_mask & STATX_SUBVOL))
 		return -ENODATA;
-	*id = stat.subvol;
+	*subvol = stat.subvol;
+	*dev = stat.dev ? stat.dev : inode->i_sb->s_dev;
 	return 0;
+}
+
+int nexus_inode_subvol(struct inode *inode, u64 *id)
+{
+	dev_t dev;
+
+	return nx_resolve(inode, id, &dev);
+}
+
+dev_t nexus_inode_vol_dev(struct inode *inode)
+{
+	u64 subvol;
+	dev_t dev;
+
+	if (nx_resolve(inode, &subvol, &dev))
+		return inode->i_sb->s_dev;
+	return dev;
 }
 
 /* True when both inodes belong to one volume identity: the same
@@ -169,19 +195,124 @@ uint64_t nexus_volume_sentinel_dev(void)
 	return nexus_core_dev();
 }
 
-/* Policy cache, one entry per volume (superblock plus subvolume). The
- * xattrs are read on a miss or once the entry is stale; a write to a
- * trusted.vos. xattr on the superblock marks its entries stale. */
-struct nx_vpol {
-	struct list_head	list;
-	struct super_block	*sb;
-	u64			subvol;
-	uint32_t		flags;
-	bool			stale;
-};
+LIST_HEAD(nexus_sbs);
+DEFINE_SPINLOCK(nexus_sbs_lock);
 
-static LIST_HEAD(nx_vpols);
-static DEFINE_SPINLOCK(nx_vpols_lock);
+struct nexus_sb *nexus_sb_find(struct super_block *sb)
+{
+	struct nexus_sb *n;
+
+	list_for_each_entry(n, &nexus_sbs, list)
+		if (n->sb == sb)
+			return n;
+	return NULL;
+}
+
+struct nexus_sb *nexus_sb_get(struct super_block *sb)
+{
+	struct nexus_sb *n, *fresh;
+	unsigned long flags;
+
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	n = nexus_sb_find(sb);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	if (n)
+		return n;
+
+	/* No entry without a teardown hook on its superblock. */
+	if (nexus_nm_sb_life_ensure(sb))
+		return NULL;
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return NULL;
+	fresh->sb = sb;
+	INIT_LIST_HEAD(&fresh->vols);
+	INIT_LIST_HEAD(&fresh->vq_items);
+	init_waitqueue_head(&fresh->vq_wq);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	n = nexus_sb_find(sb);
+	if (!n) {
+		list_add_tail(&fresh->list, &nexus_sbs);
+		n = fresh;
+		fresh = NULL;
+	}
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	kfree(fresh);
+	return n;
+}
+
+/* Caller holds nexus_sbs_lock. */
+static struct nexus_vol *nx_vol_find(struct nexus_sb *nsb, u64 subvol)
+{
+	struct nexus_vol *v;
+
+	list_for_each_entry(v, &nsb->vols, list)
+		if (v->subvol == subvol)
+			return v;
+	return NULL;
+}
+
+struct nexus_vol *nexus_vol_get(struct inode *inode)
+{
+	struct nexus_sb *nsb;
+	struct nexus_vol *v, *fresh;
+	unsigned long flags;
+	u64 subvol;
+	dev_t dev;
+
+	if (!inode || !inode->i_sb || nx_resolve(inode, &subvol, &dev))
+		return NULL;
+	nsb = nexus_sb_get(inode->i_sb);
+	if (!nsb)
+		return NULL;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	v = nx_vol_find(nsb, subvol);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	if (v)
+		return v;
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return NULL;
+	fresh->nsb = nsb;
+	fresh->subvol = subvol;
+	fresh->dev = dev;
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	v = nx_vol_find(nsb, subvol);
+	if (!v) {
+		list_add(&fresh->list, &nsb->vols);
+		v = fresh;
+		fresh = NULL;
+	}
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	kfree(fresh);
+	return v;
+}
+
+void nexus_sb_gone(struct super_block *sb)
+{
+	struct nexus_sb *nsb;
+	struct nexus_vol *v, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(sb);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	if (!nsb)
+		return;
+	/* Still listed while the index worker drains, so it cannot make a
+	 * second entry for this superblock. */
+	nexus_index_sb_gone(nsb);
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	list_del(&nsb->list);
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
+	list_for_each_entry_safe(v, tmp, &nsb->vols, list) {
+		if (v->nested)
+			nexus_query_nested_put(v->nested);
+		iput(v->pol_root);
+		kfree(v);
+	}
+	kfree(nsb);
+}
 
 /* The volume root: the superblock root, or the subvolume root on btrfs.
  * Returns a referenced dentry. */
@@ -219,29 +350,36 @@ static bool nx_vpol_read_off(struct dentry *root, const char *name)
 	       (n == 3 || buf[3] == '\n');
 }
 
+/* Caller holds nexus_sbs_lock. */
+static bool nx_vpol_ctime_same(struct nexus_vol *vol)
+{
+	struct timespec64 now = inode_get_ctime(vol->pol_root);
+
+	return timespec64_equal(&now, &vol->pol_ctime);
+}
+
 uint32_t nexus_volume_policy(struct inode *inode)
 {
+	struct nexus_vol *vol;
 	struct dentry *root;
-	struct nx_vpol *p, *fresh = NULL;
 	uint32_t flags = 0;
-	bool changed = false, was_off;
+	unsigned long irq;
+	bool changed, was_off;
 	u64 subvol;
 
 	if (!inode || !inode->i_sb)
 		return 0;
-	subvol = 0;
-	if (nexus_inode_is_btrfs(inode) && nexus_inode_subvol(inode, &subvol))
-		subvol = 0;
-	spin_lock(&nx_vpols_lock);
-	list_for_each_entry(p, &nx_vpols, list) {
-		if (p->sb == inode->i_sb && p->subvol == subvol &&
-		    !p->stale) {
-			flags = p->flags;
-			spin_unlock(&nx_vpols_lock);
-			return flags;
-		}
+	vol = nexus_vol_get(inode);
+	if (!vol)
+		return 0;
+	spin_lock_irqsave(&nexus_sbs_lock, irq);
+	if (vol->pol_valid && !vol->pol_stale && vol->pol_root &&
+	    nx_vpol_ctime_same(vol)) {
+		flags = vol->pol_flags;
+		spin_unlock_irqrestore(&nexus_sbs_lock, irq);
+		return flags;
 	}
-	spin_unlock(&nx_vpols_lock);
+	spin_unlock_irqrestore(&nexus_sbs_lock, irq);
 
 	root = nexus_volume_root_dentry(inode, &subvol);
 	if (!root)
@@ -251,42 +389,23 @@ uint32_t nexus_volume_policy(struct inode *inode)
 	if (nx_vpol_read_off(root, NEXUS_VOL_POLICY_INDEX_XATTR))
 		flags |= NEXUS_VOLUME_POLICY_INDEX_OFF;
 
-	for (;;) {
-		spin_lock(&nx_vpols_lock);
-		list_for_each_entry(p, &nx_vpols, list) {
-			if (p->sb == inode->i_sb && p->subvol == subvol) {
-				was_off = p->flags &
-					  NEXUS_VOLUME_POLICY_INDEX_OFF;
-				changed = was_off !=
-					  !!(flags &
-					     NEXUS_VOLUME_POLICY_INDEX_OFF);
-				p->flags = flags;
-				p->stale = false;
-				goto found;
-			}
-		}
-		if (fresh) {
-			fresh->sb = inode->i_sb;
-			fresh->subvol = subvol;
-			fresh->flags = flags;
-			list_add(&fresh->list, &nx_vpols);
-			fresh = NULL;
-			/* A first sight of "off" may follow a reboot. */
-			changed = flags & NEXUS_VOLUME_POLICY_INDEX_OFF;
-			goto found;
-		}
-		spin_unlock(&nx_vpols_lock);
-		fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
-		if (!fresh)
-			goto out;
-	}
-found:
-	spin_unlock(&nx_vpols_lock);
-	kfree(fresh);
+	spin_lock_irqsave(&nexus_sbs_lock, irq);
+	was_off = vol->pol_flags & NEXUS_VOLUME_POLICY_INDEX_OFF;
+	/* A first sight of "off" may follow a reboot. */
+	changed = vol->pol_valid ?
+		  was_off != !!(flags & NEXUS_VOLUME_POLICY_INDEX_OFF) :
+		  !!(flags & NEXUS_VOLUME_POLICY_INDEX_OFF);
+	vol->pol_flags = flags;
+	vol->pol_valid = true;
+	vol->pol_stale = false;
+	if (!vol->pol_root && root->d_inode)
+		vol->pol_root = igrab(root->d_inode);
+	if (vol->pol_root)
+		vol->pol_ctime = inode_get_ctime(vol->pol_root);
+	spin_unlock_irqrestore(&nexus_sbs_lock, irq);
 	/* Off marks the index stale, on rebuilds it. */
 	if (changed && root->d_inode)
 		nexus_index_mark_dirty(root->d_inode);
-out:
 	dput(root);
 	return flags;
 }
@@ -295,31 +414,18 @@ out:
 void nexus_volume_policy_xattr_event(struct super_block *sb,
 	const char *name)
 {
-	struct nx_vpol *p;
+	struct nexus_sb *nsb;
+	struct nexus_vol *v;
+	unsigned long flags;
 
 	if (!name || strncmp(name, "trusted.vos.", 12))
 		return;
-	spin_lock(&nx_vpols_lock);
-	list_for_each_entry(p, &nx_vpols, list)
-		if (p->sb == sb)
-			p->stale = true;
-	spin_unlock(&nx_vpols_lock);
-}
-
-void nexus_volume_policy_sb_gone(struct super_block *sb)
-{
-	struct nx_vpol *p, *tmp;
-	LIST_HEAD(dead);
-
-	spin_lock(&nx_vpols_lock);
-	list_for_each_entry_safe(p, tmp, &nx_vpols, list)
-		if (p->sb == sb)
-			list_move(&p->list, &dead);
-	spin_unlock(&nx_vpols_lock);
-	list_for_each_entry_safe(p, tmp, &dead, list) {
-		list_del(&p->list);
-		kfree(p);
-	}
+	spin_lock_irqsave(&nexus_sbs_lock, flags);
+	nsb = nexus_sb_find(sb);
+	if (nsb)
+		list_for_each_entry(v, &nsb->vols, list)
+			v->pol_stale = true;
+	spin_unlock_irqrestore(&nexus_sbs_lock, flags);
 }
 
 static int nx_vpol_write(struct dentry *root, const char *name, bool off)
